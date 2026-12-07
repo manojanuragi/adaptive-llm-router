@@ -278,7 +278,11 @@ pip install scikit-learn
 python3 training/train_router.py                # evaluates, then updates the model
 ```
 
-Labelling is resumable. Wait for a few hundred labels before retraining.
+Each result is saved to `training/data/outcomes.jsonl` as it is graded, so
+you can stop and rerun the same command to continue. After 4 failures in a
+row (usually a Claude usage limit or an expired login) the script stops by
+itself. The full run can take hours on a laptop; on a Mac, start it with
+`caffeinate -i` to prevent idle sleep. Wait for a few hundred labels before retraining.
 
 ---
 

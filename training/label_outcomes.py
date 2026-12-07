@@ -54,6 +54,7 @@ OUT_PATH = os.path.join(DATA_DIR, "outcomes.jsonl")
 ACCEPT_SCORE = 7
 # Judge answer quality, not speed: laptops can need minutes for a long answer.
 LOCAL_TIMEOUT_S = 300
+MAX_CONSECUTIVE_FAILURES = 4
 
 JUDGE_PROMPT = """You are grading whether an answer is good enough to give to the user as-is.
 
@@ -206,13 +207,18 @@ def main() -> None:
         return
 
     os.makedirs(DATA_DIR, exist_ok=True)
+    failures = 0
     with open(OUT_PATH, "a") as f:
         for i, row in enumerate(todo, 1):
             try:
                 result = label_one(row, registry, Validator(registry), local_spec, judge_spec)
             except (FrontierLLMError, ValueError, KeyError) as e:
-                print(f"[{i}/{len(todo)}] {row['id']}: skipped ({e})")
+                print(f"[{i}/{len(todo)}] {row['id']}: skipped ({e})", flush=True)
+                failures += 1
+                if failures >= MAX_CONSECUTIVE_FAILURES:
+                    raise SystemExit("Stopping: repeated failures (usage limit or login?). Rerun later to resume.")
                 continue
+            failures = 0
             f.write(json.dumps(result) + "\n")
             f.flush()
             outcomes.append(result)

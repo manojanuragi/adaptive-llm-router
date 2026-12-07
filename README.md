@@ -69,6 +69,9 @@ model, at the cost of paying for some that it could have handled. Limits:
   labels are a poor stand-in for what the local model can really do. All three
   debugging answers were good, for example, and the guessed scores in
   `models.yaml` never let debugging stay local.
+- **Labelling all 312 tasks with real outcomes began on 2026-12-07.** The
+  shipped classifier does not use those labels yet. It will be replaced only
+  if a retrained one does better on held-out tasks.
 - The tasks are synthetic and "hard" is the author's label, not a measured
   outcome. Run `training/label_outcomes.py` (one Claude call per task), then
   `training/train_router.py`, to train on judged local-model answers.
