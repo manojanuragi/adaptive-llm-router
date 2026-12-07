@@ -61,6 +61,12 @@ class TaskFeatures:
     context_size: int
     is_code: bool
     matched_tool: Optional[str] = None
+    # How sure the analyzer is about `category` (0..1): 1.0 for tool
+    # matches and declared task types, lower when categories compete.
+    classification_confidence: float = 1.0
+    # Human-readable evidence behind category/complexity, surfaced in
+    # RouteDecision.reason so routing stays explainable.
+    signals: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -100,3 +106,6 @@ class ExecutionResult:
     cost_saved_pct: float = 0.0
     tokens_saved: int = 0
     tokens_saved_pct: float = 0.0
+    # Validator evidence for a Tier-1 result (kept even when it stayed
+    # local, so "why did/didn't this escalate?" is always answerable).
+    validation_reasons: List[str] = field(default_factory=list)

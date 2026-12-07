@@ -18,6 +18,22 @@ class AdaptiveRouter:
         self.registry = registry
 
     def route(self, envelope: TaskEnvelope, features: TaskFeatures) -> RouteDecision:
+        decision = self._route(envelope, features)
+        if decision.route != RouteTier.TOOL:
+            # Analyzer evidence goes last so the decisive reason stays first.
+            decision.reason.append(
+                f"classified as '{features.category}' "
+                f"(confidence {features.classification_confidence:.2f}, complexity {features.complexity:.2f})"
+            )
+            decision.reason.extend(features.signals)
+        return decision
+
+    def escalation_target(self, category: str):
+        """Best cloud model for this category, or None if none registered."""
+        cloud_models = self.registry.cloud_capable_models()
+        return self._best_model(cloud_models, category) if cloud_models else None
+
+    def _route(self, envelope: TaskEnvelope, features: TaskFeatures) -> RouteDecision:
         reasons: List[str] = []
 
         # Tier 0 — deterministic tool always wins if one matched. Section 5:

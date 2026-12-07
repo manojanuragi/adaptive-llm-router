@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -48,7 +48,7 @@ class ModelRegistry:
             )
 
         self._capability_matrix: Dict[str, Dict[str, float]] = raw.get("capability_matrix", {})
-        self._escalation_cfg: Dict[str, float] = raw.get("escalation", {})
+        self._escalation_cfg: Dict[str, Any] = raw.get("escalation", {}) or {}
 
     def get(self, name: str) -> Optional[ModelSpec]:
         return self._models.get(name)
@@ -78,3 +78,21 @@ class ModelRegistry:
     @property
     def complexity_frontier_threshold(self) -> float:
         return float(self._escalation_cfg.get("complexity_frontier_threshold", 0.80))
+
+    def threshold_for(self, category: str) -> float:
+        """Escalation threshold for one category, falling back to the global one.
+
+        Lets you demand more of the local model where mistakes are costly
+        (e.g. code_generation) and less where it's near frontier parity.
+        """
+        per_category = self._escalation_cfg.get("category_thresholds") or {}
+        return float(per_category.get(category, self.confidence_threshold))
+
+    @property
+    def self_consistency_samples(self) -> int:
+        """Total local samples to draw for a borderline result (1 = off)."""
+        return max(1, int(self._escalation_cfg.get("self_consistency_samples", 1)))
+
+    @property
+    def self_consistency_gray_zone(self) -> float:
+        return float(self._escalation_cfg.get("self_consistency_gray_zone", 0.08))

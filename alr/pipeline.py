@@ -22,6 +22,7 @@ path can bypass it, closing the "policy engine missing" gap.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from typing import Optional
@@ -36,7 +37,7 @@ from .frontier_llm import (
 )
 from .local_llm import LocalLLMUnavailable, call_local_llm, call_local_llm_async
 from .logging_config import get_logger
-from .models import ExecutionResult, RouteDecision, RouteTier, TaskEnvelope
+from .models import ExecutionResult, Privacy, RouteDecision, RouteTier, TaskEnvelope
 from .policy import PolicyDecision, PolicyEngine
 from .registry import ModelRegistry
 from .router import AdaptiveRouter
@@ -45,6 +46,9 @@ from .tracing import build_trace_store
 from .validator import Validator
 
 log = get_logger("pipeline")
+
+# Upper bound on raw context forwarded to the local model (word proxy).
+LOCAL_CONTEXT_MAX_WORDS = 6000
 
 
 class PolicyDeniedError(Exception):
@@ -165,6 +169,83 @@ class Pipeline:
         )
 
     # ---------------------------------------------------------------
+    # Shared VALIDATE -> ESCALATE steps (identical for sync and async)
+    # ---------------------------------------------------------------
+    def _validate_local(self, envelope, decision, features, result, samples=None):
+        """Score a Tier-1 result. `samples` are extra ExecutionResults of
+        the same prompt for self-consistency; failed samples are ignored."""
+        sample_texts = None
+        if samples:
+            sample_texts = [str(result.output)] + [str(r.output) for r in samples if r.success]
+        validation = self.validator.validate_local_result(
+            text=str(result.output),
+            model_name=decision.model,
+            category=features.category,
+            self_reported_confidence=getattr(result, "_self_reported_confidence", None),
+            task=envelope.task,
+            truncated=getattr(result, "_truncated", False),
+            samples=sample_texts,
+        )
+        result.confidence = validation.confidence
+        result.validation_reasons = validation.reasons
+        return validation
+
+    def _extra_samples_needed(self, validation) -> int:
+        n = self.registry.self_consistency_samples
+        if n <= 1 or not self.validator.is_borderline(validation):
+            return 0
+        return n - 1
+
+    def _escalation_decision(self, envelope, decision, features, result, validation) -> Optional[RouteDecision]:
+        """Frontier RouteDecision to escalate to, or None to keep the local
+        result. Escalates on low validation confidence *and* when the local
+        model was unreachable (section 22: fail over, don't fail the task)."""
+        if result.success:
+            if validation is None or not validation.should_escalate:
+                return None
+        elif result.escalation_reason != "local model unavailable":
+            return None
+
+        target = self.router.escalation_target(features.category)
+        if envelope.privacy == Privacy.RESTRICTED or target is None:
+            if result.success:
+                result.escalation_reason = (
+                    "would escalate but privacy=restricted or no frontier model registered"
+                )
+            return None
+
+        return RouteDecision(
+            trace_id=envelope.trace_id,
+            route=RouteTier.FRONTIER,
+            model=target.name,
+            reason=decision.reason + [f"escalated from {decision.model} to {target.name}"],
+            confidence=self.registry.expected_quality(target.name, features.category),
+        )
+
+    @staticmethod
+    def _mark_escalated(escalated: ExecutionResult, local: ExecutionResult, validation) -> ExecutionResult:
+        escalated.escalated = True
+        if validation is not None:
+            escalated.escalation_reason = "; ".join(validation.reasons)
+            escalated.validation_reasons = validation.reasons
+        else:
+            escalated.escalation_reason = local.escalation_reason
+        return escalated
+
+    def _build_local_prompt(self, envelope: TaskEnvelope) -> str:
+        """Tier 1 is free and local, so it gets the caller's raw evidence
+        directly (bounded so a huge paste can't blow the model's context);
+        only the frontier path goes through the Context Firewall."""
+        raw_context = envelope.payload.get("context_text")
+        if not raw_context:
+            return envelope.task
+        words = raw_context.split()
+        if len(words) > LOCAL_CONTEXT_MAX_WORDS:
+            half = LOCAL_CONTEXT_MAX_WORDS // 2
+            raw_context = " ".join(words[:half]) + "\n...[truncated]...\n" + " ".join(words[-half:])
+        return f"{envelope.task}\n\nContext:\n{raw_context}"
+
+    # ---------------------------------------------------------------
     # Synchronous path
     # ---------------------------------------------------------------
     def run(self, envelope: TaskEnvelope) -> ExecutionResult:
@@ -184,29 +265,17 @@ class Pipeline:
 
         result = self._execute(envelope, decision)
 
-        if decision.route == RouteTier.LOCAL and result.success:
-            validation = self.validator.validate_local_result(
-                text=str(result.output),
-                model_name=decision.model,
-                category=features.category,
-                self_reported_confidence=getattr(result, "_self_reported_confidence", None),
-            )
-            result.confidence = validation.confidence
-            if validation.should_escalate:
-                cloud_models = self.registry.cloud_capable_models()
-                if envelope.privacy.value == "restricted" or not cloud_models:
-                    result.escalation_reason = (
-                        "would escalate but privacy=restricted or no frontier model registered"
-                    )
-                else:
-                    frontier_model = cloud_models[0].name
-                    escalated_decision = self.router.route(envelope, features)
-                    escalated_decision.route = RouteTier.FRONTIER
-                    escalated_decision.model = frontier_model
-                    escalated_result = self._execute(envelope, escalated_decision)
-                    escalated_result.escalated = True
-                    escalated_result.escalation_reason = "; ".join(validation.reasons)
-                    result = escalated_result
+        if decision.route == RouteTier.LOCAL:
+            validation = None
+            if result.success:
+                validation = self._validate_local(envelope, decision, features, result)
+                extra = self._extra_samples_needed(validation)
+                if extra:
+                    samples = [self._execute(envelope, decision) for _ in range(extra)]
+                    validation = self._validate_local(envelope, decision, features, result, samples)
+            target = self._escalation_decision(envelope, decision, features, result, validation)
+            if target is not None:
+                result = self._mark_escalated(self._execute(envelope, target), result, validation)
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
@@ -234,13 +303,14 @@ class Pipeline:
         if decision.route == RouteTier.LOCAL:
             spec = self.registry.get(decision.model)
             try:
-                resp = call_local_llm(spec, envelope.task)
+                resp = call_local_llm(spec, self._build_local_prompt(envelope))
                 result = ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=resp.text, confidence=decision.confidence, success=True,
                     input_tokens=resp.input_tokens, output_tokens=resp.output_tokens,
                 )
                 result._self_reported_confidence = resp.self_reported_confidence  # type: ignore[attr-defined]
+                result._truncated = resp.truncated  # type: ignore[attr-defined]
                 return result
             except LocalLLMUnavailable as e:
                 return ExecutionResult(
@@ -287,29 +357,19 @@ class Pipeline:
 
         result = await self._execute_async(envelope, decision)
 
-        if decision.route == RouteTier.LOCAL and result.success:
-            validation = self.validator.validate_local_result(
-                text=str(result.output),
-                model_name=decision.model,
-                category=features.category,
-                self_reported_confidence=getattr(result, "_self_reported_confidence", None),
-            )
-            result.confidence = validation.confidence
-            if validation.should_escalate:
-                cloud_models = self.registry.cloud_capable_models()
-                if envelope.privacy.value == "restricted" or not cloud_models:
-                    result.escalation_reason = (
-                        "would escalate but privacy=restricted or no frontier model registered"
+        if decision.route == RouteTier.LOCAL:
+            validation = None
+            if result.success:
+                validation = self._validate_local(envelope, decision, features, result)
+                extra = self._extra_samples_needed(validation)
+                if extra:
+                    samples = await asyncio.gather(
+                        *(self._execute_async(envelope, decision) for _ in range(extra))
                     )
-                else:
-                    frontier_model = cloud_models[0].name
-                    escalated_decision = self.router.route(envelope, features)
-                    escalated_decision.route = RouteTier.FRONTIER
-                    escalated_decision.model = frontier_model
-                    escalated_result = await self._execute_async(envelope, escalated_decision)
-                    escalated_result.escalated = True
-                    escalated_result.escalation_reason = "; ".join(validation.reasons)
-                    result = escalated_result
+                    validation = self._validate_local(envelope, decision, features, result, list(samples))
+            target = self._escalation_decision(envelope, decision, features, result, validation)
+            if target is not None:
+                result = self._mark_escalated(await self._execute_async(envelope, target), result, validation)
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
@@ -337,13 +397,14 @@ class Pipeline:
         if decision.route == RouteTier.LOCAL:
             spec = self.registry.get(decision.model)
             try:
-                resp = await call_local_llm_async(spec, envelope.task)
+                resp = await call_local_llm_async(spec, self._build_local_prompt(envelope))
                 result = ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=resp.text, confidence=decision.confidence, success=True,
                     input_tokens=resp.input_tokens, output_tokens=resp.output_tokens,
                 )
                 result._self_reported_confidence = resp.self_reported_confidence  # type: ignore[attr-defined]
+                result._truncated = resp.truncated  # type: ignore[attr-defined]
                 return result
             except LocalLLMUnavailable as e:
                 return ExecutionResult(

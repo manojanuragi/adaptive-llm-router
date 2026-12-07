@@ -167,6 +167,8 @@ def route(req: TaskRequest, caller_id: str = Depends(require_api_key)) -> Dict[s
         "trace_id": decision.trace_id, "route": decision.route.value, "model": decision.model,
         "reason": decision.reason, "confidence": decision.confidence,
         "category": features.category, "complexity": features.complexity,
+        "classification_confidence": features.classification_confidence,
+        "reasoning_depth": features.reasoning_depth,
     }
 
 
@@ -193,6 +195,7 @@ async def execute(req: TaskRequest, caller_id: str = Depends(require_api_key)) -
         "baseline_cost": result.baseline_cost, "cost_saved": result.cost_saved,
         "cost_saved_pct": result.cost_saved_pct, "tokens_saved": result.tokens_saved,
         "tokens_saved_pct": result.tokens_saved_pct, "caller_id": caller_id,
+        "validation_reasons": result.validation_reasons,
     }
 
 

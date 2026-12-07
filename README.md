@@ -7,15 +7,11 @@ with confidence-based escalation, a context firewall, trace logging, a
 full evaluation-metrics framework (sections 16–18), and horizontal
 autoscaling support.
 
-New to this repo? [SETUP.md](SETUP.md) is the step-by-step "do this,
-then this" path. [ARCHITECTURE.md](ARCHITECTURE.md) has the request-flow
-and module diagrams. This file is the full technical reference.
-
 ## What's actually implemented vs. stubbed
 
 | Component | Status |
 |---|---|
-| Task Analyzer (keyword/heuristic classification) | ✅ real, tested |
+| Task Analyzer (weighted rule-based classification, Stage 2) | ✅ real, tested — word-boundary weighted rules, classification confidence, explainable complexity modifiers, guarded Tier-0 matching; see "Stage 2" below |
 | Model Registry (YAML-backed) | ✅ real, tested |
 | Rule-based Router (Strategy A) | ✅ real, tested |
 | Tier 0 deterministic tools (git, grep, json/csv parse, tests) | ✅ real, tested, path-sandboxed |
@@ -23,11 +19,10 @@ and module diagrams. This file is the full technical reference.
 | Tier 2 frontier LLM connector (Claude) | ✅ real code, sync + async, retry/circuit-breaker; **two selectable transports** — shell out to the `claude` CLI, billed against your Claude Pro/Max subscription (interactive `claude login`, or headless via `CLAUDE_CODE_OAUTH_TOKEN`), or call the raw Anthropic Messages API directly (optional, `ANTHROPIC_API_KEY`) — see "Two ways to run Tier 2" below |
 | Token/cost savings tracking (per response + rolled up) | ✅ real, tested — `Pipeline._compute_savings()`; see "Token & cost savings tracking" below |
 | Scheduled savings benchmark, committed to git every 6h | ✅ real — `.github/workflows/benchmark.yml` + `benchmarks/record_savings.py`; see "Scheduled savings benchmark" below |
-| Confidence/escalation logic | ✅ real, tested (heuristic signals — see "Honest limitations") |
+| Confidence/escalation logic | ✅ real, tested — Stage-2 validator (hard-failure checks, per-category thresholds, optional self-consistency voting, local-outage failover); still heuristic, see "Honest limitations" |
 | Context firewall (compression + progressive disclosure) | ✅ real, tested, wired into frontier calls when `payload["context_text"]` is set |
 | Policy engine (section 21) | ✅ real, tested — deny/require-approval on high-risk patterns, enforced inside the pipeline |
-| Auth (API keys) | ✅ real, tested — supports optional `key:identity` labels for per-caller usage tracking (see "Per-caller usage tracking" below) |
-| Frontier auth startup enforcement | ✅ real, tested — `validate_frontier_auth()` refuses to start the API if no usable Claude credential is configured, instead of failing confusingly on the first request |
+| Auth (API keys) | ✅ real, tested |
 | Rate limiting | ✅ real, tested — **Redis-backed and verified across independently running containers** when `REDIS_URL` is set; falls back to in-memory (single-process) otherwise |
 | Retry + circuit breaker | ✅ real, tested |
 | Trace store + rollup metrics | ✅ real, tested — **Postgres backend verified against a live `postgres:16-alpine` instance**, including a concurrent-startup race that was found and fixed (see Autoscaling section); SQLite remains the single-replica default |
@@ -38,25 +33,70 @@ and module diagrams. This file is the full technical reference.
 | Model competition, router memory, dynamic model marketplace | ❌ not built — "Advanced Features" in the doc, intentionally deferred |
 | Approval-workflow UI (Slack/queue/human-in-the-loop) | ❌ not built — `PolicyEngine.approval_callback` is a hook for you to wire up |
 
-99 tests pass. 90 of them use only the Python standard library + PyYAML
+150 tests pass. All but 9 use only the Python standard library + PyYAML
 (no network, no API keys, no local model server, no Docker required) —
-that count includes `test_frontier_transport.py` (CLI/API dispatch,
-frontier-auth startup validation, with `urllib`/`subprocess` mocked) and
-`test_savings.py` (token/cost savings tracking). 9 more exercise the
-Redis/Postgres-backed autoscaling path against real containers and
-auto-skip if those aren't reachable (see "Testing the autoscaling path"
-below). Run them yourself: `python3 -m unittest discover -s tests -v`.
+that count includes `test_frontier_transport.py` (CLI/API dispatch, with
+`urllib` mocked), `test_savings.py` (token/cost savings tracking) and
+`test_stage2.py` (Stage-2 classification/validation/failover). 9
+more exercise the Redis/Postgres-backed autoscaling path against real
+containers and auto-skip if those aren't reachable (see "Testing the
+autoscaling path" below). Run them yourself:
+`python3 -m unittest discover -s tests -v`.
+
+## Stage 2: classification & validation upgrades
+
+**Classification (`alr/analyzer.py`)**
+- Word-boundary, weighted rules per category: intent verbs ("summarize",
+  "refactor", "extract") outweigh incidental nouns ("logs", "file"), and
+  substrings no longer misfire ("plan" in "explanation").
+- New `code_explanation` category ("explain", "walk me through", "how does
+  X work") with capability-matrix entries, and more debugging cues
+  ("investigate", "why", "500 errors").
+- `TaskFeatures.classification_confidence` (margin over the runner-up,
+  damped by evidence strength) and `TaskFeatures.signals` (what matched,
+  what adjusted complexity). Both show up in `RouteDecision.reason` and
+  `POST /route`.
+- Complexity = category base + bounded, logged modifiers: task length,
+  multi-step lists, hard constraints (production, concurrency,
+  distributed, migration...), simplicity cues, ambiguous classification,
+  context size, risk. `reasoning_depth` is now estimated separately.
+- Tier-0 tool matches only fire for short command-shaped tasks, so "how
+  should we restructure CI so we run tests faster?" no longer runs pytest.
+- Declared `task_type` aliases (`debugging`, `coding`, `security`, ...)
+  map to canonical categories; unknown ones fall back to keyword scoring.
+
+**Validation (`alr/validator.py`)**
+- Weighted blend: registry prior (anchor), self-report (asymmetric:
+  claimed certainty is capped at 0.90 and half-weighted, admitted doubt
+  counts fully), plus self-consistency agreement when available.
+- Hard failures escalate regardless of score: empty output, refusals,
+  generation stopped at the token limit (Ollama `done_reason=length`),
+  and "return JSON" tasks whose output doesn't parse.
+- Soft penalties: graded hedging, unbalanced code fences, repetition
+  loops, code tasks answered with no code.
+- Per-category thresholds (`escalation.category_thresholds` in
+  `models.yaml`; stricter for code generation and debugging).
+- Self-consistency voting: with `self_consistency_samples: N > 1`, extra
+  samples are drawn **only** when the single-shot confidence is within
+  `self_consistency_gray_zone` of the threshold, so confident and
+  clearly bad answers cost one call.
+
+**Pipeline (`alr/pipeline.py`)**
+- If the local model is unreachable, the task fails over to frontier
+  instead of returning an error (never for `privacy=restricted`).
+- Escalation goes to the best frontier model for the category, not
+  whichever cloud model happens to be listed first.
+- The local model now receives `payload["context_text"]` (capped at 6k
+  words, head and tail). Before this, "summarize these logs" reached the
+  local model without the logs.
+- The `CONFIDENCE: 0.NN` line is stripped from local output.
+- `ExecutionResult.validation_reasons` (also in `POST /execute`) explains
+  why a result stayed local or escalated.
+- Sync and async paths share one validate→escalate implementation.
 
 ## Quick start
 
-**Requirements:** Python 3.11 or 3.12 (matches the CI matrix — other 3.x
-versions likely work but aren't tested).
-
 ```bash
-# 0. Get the code
-git clone <this-repo-url>
-cd adaptive-llm-router
-
 # 1. Zero-dependency taste test — routing decisions only, no execution
 pip install pyyaml   # if you don't have it
 python3 demo.py
@@ -65,7 +105,7 @@ python3 demo.py
 python3 -m unittest discover -s tests -v
 
 # 3. Real execution (needs Ollama running and/or the `claude` CLI logged in —
-#    see "Two ways to run Tier 2" below; no API key required)
+#    see "Using your existing Claude CLI login" below; no API key required)
 python3 pipeline_demo.py
 
 # 4. HTTP API
@@ -216,10 +256,6 @@ tests/
   test_savings.py                Pipeline._compute_savings — token/cost savings tracking
 demo.py               Zero-dependency routing-decisions-only demo
 pipeline_demo.py      Full pipeline demo with real execution
-alr_cli.py            Route your own ad-hoc tasks from the terminal — the actual day-to-day tool, not a fixed demo (see SETUP.md step 7)
-bin/alr               Thin wrapper around alr_cli.py — symlink onto your PATH for a short `alr "..."` command, same pattern as `claude` (see SETUP.md step 7)
-alr_mcp_server.py     MCP server — exposes route_task/get_alr_usage_summary as tools an MCP client (Claude Code) can call mid-conversation (see SETUP.md step 14)
-.mcp.json             Project-scoped MCP server registration for alr_mcp_server.py (Claude Code prompts for approval before trusting it)
 benchmarks/
   compare_direct_vs_router.py  Direct Claude vs. adaptive router — cost + accuracy (see "Benchmark" section)
   record_savings.py            Scheduled savings snapshot — run by benchmark.yml every 6h (see "Scheduled savings benchmark")
@@ -425,56 +461,6 @@ as the rest of this MVP's economics, see Honest limitations below):**
   `ALTER TABLE ... ADD COLUMN` so existing trace databases don't need to
   be recreated.
 
-## Per-caller usage tracking
-
-If you're running one deployment that multiple people/services call
-(a shared team API), each caller can get their own named API key instead
-of everyone sharing one anonymous secret — and their usage gets tracked
-separately in your own trace store.
-
-**Set up labeled keys** — `ALR_API_KEYS` accepts an optional
-`key:identity` label per entry, comma-separated:
-
-```bash
-ALR_API_KEYS=sk-alice-xyz:alice,sk-bob-abc:bob,sk-team-ci:ci-pipeline
-```
-
-A plain key with no `:label` still works exactly as before for
-*authentication* — this is fully backward compatible with existing
-`ALR_API_KEYS=key1,key2` configs. Its *identity*, however, is a short
-hash of the key (`unlabeled-a1b2c3d4`), never the key itself — an
-earlier version of this feature used the raw key as the identity, which
-`GET /metrics`' `usage_by_caller` (below) would then hand back to any
-other caller with a valid key, leaking a live credential. Found via
-security review and fixed; see `alr/auth.py::load_api_keys_from_env`.
-The label is never a secret either way — pick a name, a GitHub username,
-a team name — since it ends up in trace data and API responses.
-
-**Where the identity shows up:**
-- `POST /execute` returns a `caller_id` field alongside the result.
-- `GET /metrics` and `GET /metrics/full` both add `usage_by_caller` — a
-  `{identity: {requests, cost, cost_saved}}` breakdown for every caller
-  that's used this deployment, e.g.:
-  ```json
-  {"usage_by_caller": {"alice": {"requests": 12, "cost": 0.081, "cost_saved": 0.24}}}
-  ```
-  This is intentionally a shared, unscoped dashboard for one team's own
-  deployment (see `alr/auth.py`'s own "single team's internal use" scope)
-  — not a boundary between mutually-distrusting tenants. Swap in real
-  auth (OAuth/JWT/mTLS) before using this for anything beyond that.
-- The trace store persists a `caller_id` column per row (SQLite and
-  Postgres, migrated in place) — `"anonymous"` for unauthenticated
-  traffic, `unlabeled-<hash>` for an unlabeled key, or the configured
-  label — matching `alr/auth.py::resolve_caller_id`.
-
-This only tracks usage on infrastructure *you* control (your own trace
-store) — it has nothing to do with, and never touches, anyone's GitHub
-account. If you want callers to authenticate with something like a real
-GitHub identity rather than a static labeled key, swap `alr/auth.py` for
-a real OAuth/JWT verifier that resolves `caller_id` from the token —
-`resolve_caller_id()` is the one function everything downstream depends
-on, so nothing else needs to change.
-
 ## Scheduled savings benchmark
 
 `.github/workflows/benchmark.yml` runs every 6 hours (`cron: "0 */6 * *
@@ -511,21 +497,6 @@ Neither secret is required for the rest of the app to work — this is only
 for the scheduled workflow. It fails loudly with a clear error if neither
 is configured, rather than silently no-opping.
 
-**Before any of this works, the workflow file has to actually be on
-GitHub** — cloning/editing this repo locally doesn't register the
-workflow by itself. Commit `.github/workflows/benchmark.yml` (and
-whatever else you've changed) and push to your default branch, or it
-won't show up under the repo's **Actions** tab and setting the secret
-beforehand accomplishes nothing yet.
-
-**If the workflow runs but fails on the final `git push` step:** check
-Settings → Actions → General → **Workflow permissions** on the repo. If
-it's set to "Read repository contents" (read-only), the `permissions:
-contents: write` declared in `benchmark.yml` usually overrides that for
-its own run, but some org-level policies enforce read-only regardless —
-switch it to "Read and write permissions" if the push step fails with a
-403.
-
 **Cost note:** this calls Claude 4 times a day, forever, for as long as
 the workflow is enabled — against your subscription's usage limits if
 using `CLAUDE_CODE_OAUTH_TOKEN`, or as metered spend if using
@@ -537,20 +508,22 @@ recurring usage.
 
 ## Honest limitations (read before you pitch this to anyone)
 
-- **The confidence signal is heuristic, not calibrated.** It blends a
-  static registry prior, the local model's own self-report (which LLMs are
-  notoriously bad at, self-reported numbers are not real calibration), and
-  regex hedge-detection. This is explicitly the doc's own "Failure 1 — Local
-  model overconfidence" risk (section 22) and it is **not solved** here —
-  only mitigated. For real deployments look at self-consistency voting
-  (sample N times, escalate on disagreement) before trusting this in
-  production; see the `askalf/hybrid` project referenced earlier for a
-  from-scratch example of that approach.
-- **The task classifier is keyword-based**, exactly as the doc recommends
-  for an MVP (section 9, Strategy A). It will misclassify tasks that don't
-  use your keyword vocabulary. This is Phase 1 by design — Phase 3 in the
-  doc's own roadmap replaces this with a learned classifier once you have
-  trace data to train on (which `tracing.py` is already collecting).
+- **The confidence signal is heuristic, not calibrated.** Stage 2 adds
+  structural checks (refusals, truncation, invalid JSON, repetition) and
+  optional self-consistency voting, but the blend weights are hand-picked,
+  not fitted. This is the doc's own "Failure 1 — Local model
+  overconfidence" risk (section 22): **mitigated, not solved**. Self-
+  consistency is off by default (`self_consistency_samples: 1`) because
+  each extra sample is another local inference call, and its agreement
+  score is lexical (word-set Jaccard), so heavily paraphrased but
+  equivalent answers can read as disagreement.
+- **The task classifier is still rule-based** (section 9, Strategy A),
+  now with weighted word-boundary rules and a classification confidence.
+  It will still misclassify tasks outside its vocabulary — the difference
+  is that those now show up as `classification_confidence < 0.6` with a
+  cautious complexity bump instead of a silent guess. Phase 3 in the doc's
+  roadmap replaces this with a learned classifier trained on the traces
+  `tracing.py` collects.
 - **The capability matrix numbers are made up.** They're structurally
   correct (local model weaker on architecture/debugging, roughly at parity
   on extraction/summarization) but not measured. Replace with real
@@ -608,12 +581,10 @@ recurring usage.
 | No CI | `.github/workflows/ci.yml` — runs the full test suite + a Docker build on every push |
 | No graceful startup/shutdown | FastAPI `lifespan` context in `api.py` |
 
-99 tests total (51 from the core/pipeline/deployment-readiness suites
-(includes the per-caller auth identity tests) + 19 in
-`tests/test_evaluation.py` + 9 in `tests/test_scaling_infra.py` + 15 in
-`tests/test_frontier_transport.py` (CLI/API dispatch, the CLI
-stdout-error-reporting regression, and frontier-auth startup validation)
-+ 5 in `tests/test_savings.py`), all passing on stdlib + PyYAML — run
+At the time of this section, 87 tests (48 from the original core/pipeline/deployment-readiness
+suites + 19 in `tests/test_evaluation.py` + 9 in
+`tests/test_scaling_infra.py` + 6 in `tests/test_frontier_transport.py`
++ 5 in `tests/test_savings.py`); the suite is now 150, all passing on stdlib + PyYAML — run
 them yourself: `python3 -m unittest discover -s tests -v`.
 
 ## What changed to make it autoscalable and add the full evaluation framework
@@ -643,13 +614,6 @@ section for exactly what was tested and how to reproduce it.
 | No per-response savings figure — only aggregate benchmark comparisons | `Pipeline._compute_savings()` populates `baseline_cost`/`cost_saved`/`cost_saved_pct`/`tokens_saved`/`tokens_saved_pct` on every `ExecutionResult`, surfaced in `/execute`, `/metrics`, `/metrics/full`, and persisted in the trace store (`_V3_COLUMNS` in `alr/tracing.py`, migrated in place) — see "Token & cost savings tracking" |
 | No automated record of savings over time | `.github/workflows/benchmark.yml` — 6-hour cron running `benchmarks/record_savings.py` against the API transport, committing results to `benchmarks/history/` — see "Scheduled savings benchmark" |
 
-## What changed to add per-caller usage tracking and startup auth enforcement
-
-| Gap | What was added |
-|---|---|
-| `ALR_API_KEYS` validated a caller but never identified *which* caller — usage wasn't attributable per key at all | `alr/auth.py::load_api_keys_from_env` now accepts optional `key:identity` labels; `resolve_caller_id()` returns the label (never the raw secret key) to `/execute`/`/route`; threaded through `TaskEnvelope.caller_id` → `Pipeline` → `TraceStore` (new `caller_id` column, `_V4_COLUMNS`, migrated in place) → `usage_by_caller` in `GET /metrics` and `/metrics/full` — see "Per-caller usage tracking" |
-| A missing/invalid frontier credential only surfaced as a confusing per-request failure (exactly what happened during development — see the CLI stdout-parsing bug fixed in `_call_frontier_llm_cli`) | `alr/frontier_llm.py::validate_frontier_auth()` runs at API startup and refuses to serve traffic if a cloud-capable model is registered but no usable credential is configured for its transport — skips the check entirely for local/tool-only deployments with no cloud model registered |
-
 ## Deploying it
 
 > **Note:** the steps below build a container image, and this Dockerfile
@@ -664,14 +628,6 @@ section for exactly what was tested and how to reproduce it.
 > your own machine (Quick start) can leave `ALR_FRONTIER_TRANSPORT` unset
 > to use the CLI-based connector with your regular `claude login` session,
 > no API key at all.
->
-> **The API will now refuse to start at all** if it has a cloud-capable
-> model registered (the default `models.yaml` always does) but no usable
-> Claude credential configured for the resolved transport —
-> `alr/frontier_llm.py::validate_frontier_auth()` runs at startup and
-> raises before the app accepts any traffic, rather than letting a
-> half-configured deployment fail confusingly on its first real request.
-> Each deployer needs their own credential; none ship with this repo.
 
 ```bash
 # 1. Configure
@@ -695,57 +651,16 @@ curl -X POST localhost:8000/execute \
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ALR_API_KEYS` | unset (auth OFF) | Comma-separated valid API keys, each optionally labeled `key:identity` (e.g. `key1:alice,key2:bob`) for per-caller usage tracking — see "Per-caller usage tracking". **Set this in any real deployment** — startup logs a warning if unset. |
+| `ALR_API_KEYS` | unset (auth OFF) | Comma-separated valid API keys. **Set this in any real deployment** — startup logs a warning if unset. |
 | `ALR_FRONTIER_TRANSPORT` | `cli` | `cli` (shells out to `claude`, billed against your subscription) or `api` (raw Anthropic Messages API, optional, billed as API usage) — see "Two ways to run Tier 2". Overridable per model via `transport:` in `models.yaml`. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Optional — headless auth for the default `cli` transport (from `claude setup-token`), billed against your Claude Pro/Max subscription. Not needed if you have an interactive `claude login` session instead. |
 | `ANTHROPIC_API_KEY` | unset | Optional — only used when `ALR_FRONTIER_TRANSPORT=api`. Not required for the default `cli` transport, interactive or headless. |
-| `DATABASE_URL` | unset (uses SQLite) | Postgres DSN — switches `build_trace_store()` to `PostgresTraceStore` (see limitations above). A free-tier Neon database works here with zero code changes — see "Cloud trace store (free tier)". |
+| `DATABASE_URL` | unset (uses SQLite) | Postgres DSN — switches `build_trace_store()` to `PostgresTraceStore` (see limitations above). |
 | `ALR_WORKSPACE_ROOT` | `.` | Root that Tier-0 filesystem tools (git/grep/ls) are sandboxed to. |
 | `ALR_MAX_BODY_BYTES` | `200000` | Max request body size. |
 | `ALR_RATE_LIMIT_CAPACITY` | `60` | Token bucket burst capacity per API key. |
 | `ALR_RATE_LIMIT_REFILL_PER_S` | `1.0` | Steady-state requests/sec per API key. |
 | `REDIS_URL` | unset (in-memory limiter) | Redis DSN — switches `build_rate_limiter()` to `RedisRateLimiter` so rate limits are shared across replicas. Falls back to in-memory (with a startup warning) if unset or unreachable. |
-
-## Cloud trace store (free tier)
-
-By default the trace store (every task, cost, savings figure, per-caller
-usage row) lives in a local SQLite file (`alr_traces.db`) — fine for a
-single machine, but it disappears if that disk does, and it isn't
-visible from anywhere else. `alr/tracing.py::build_trace_store()` already
-switches to `PostgresTraceStore` the moment `DATABASE_URL` is set, so
-pointing it at a cloud Postgres instance needs **no code change** — just
-the connection string.
-
-**[Neon](https://neon.com)** has a permanent free tier (not a time-limited
-trial) that fits this: 0.5GB storage, 100 compute-hours/month, no credit
-card required, and it scales to zero when idle (so a low-traffic personal
-deployment effectively costs nothing).
-
-**Setup:**
-1. Sign up at neon.com, create a project, and copy its connection string
-   (`postgresql://<user>:<password>@<host>/<dbname>?sslmode=require`).
-2. **Never paste that string into a chat or commit it to git** — it
-   contains a real password, the same sensitivity class as an API key.
-   Set it as an environment variable directly in your own terminal or
-   `.env` file instead:
-   ```bash
-   export DATABASE_URL="postgresql://...your-neon-connection-string..."
-   ```
-3. Run the app as usual (`uvicorn alr.api:app` or `python3
-   pipeline_demo.py`) — `psycopg[binary]` is already in
-   `requirements.txt`, so no extra install is needed. `PostgresTraceStore`
-   handles schema setup itself on first connect (including the
-   concurrent-startup-safe advisory lock described in Autoscaling below).
-4. Verify it's actually using Postgres, not silently falling back to
-   SQLite: hit `GET /ready` (fails loudly if the configured store is
-   unreachable) or check the trace data shows up in Neon's own SQL editor
-   after running a task.
-
-**Trade-off:** free-tier compute-hours and idle-scale-to-zero mean the
-*first* request after a period of inactivity pays a cold-start penalty
-(typically a few hundred ms to a couple of seconds) while Neon wakes the
-database back up — negligible for personal use, worth knowing about
-before you assume every request has the same latency.
 
 ## Autoscaling
 
@@ -834,7 +749,7 @@ values — never apply the example as-is), and `postgres.yaml`/`redis.yaml`
 for real production use).
 
 ```bash
-kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml   # your filled-in copy
+kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml  
 kubectl apply -f k8s/postgres.yaml -f k8s/redis.yaml
 kubectl apply -f k8s/deployment.yaml -f k8s/hpa.yaml
 kubectl get hpa alr-hpa --watch

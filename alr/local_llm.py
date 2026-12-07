@@ -10,6 +10,7 @@ in section 22.
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -29,9 +30,12 @@ class LocalLLMResponse:
     self_reported_confidence: Optional[float] = None
     input_tokens: int = 0
     output_tokens: int = 0
+    # True when the server stopped at its token limit (Ollama
+    # done_reason == "length") rather than finishing the answer.
+    truncated: bool = False
 
 
-def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 20.0) -> LocalLLMResponse:
+def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 45.0) -> LocalLLMResponse:
     """Call an Ollama-compatible /api/generate endpoint.
 
     Ask the model to end its answer with a confidence line so the
@@ -59,8 +63,11 @@ def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 20.0) -> Loc
     except (urllib.error.URLError, TimeoutError, ConnectionRefusedError) as e:
         raise LocalLLMUnavailable(f"Could not reach local LLM at {url}: {e}") from e
 
-    text = data.get("response", "")
-    confidence = _extract_confidence(text)
+    raw_text = data.get("response", "")
+    confidence = _extract_confidence(raw_text)
+    # The CONFIDENCE line is a signal for the Validator, not part of the
+    # answer — keep it out of what callers see.
+    text = strip_confidence_line(raw_text)
     # Ollama reports these when stream=False: prompt_eval_count = input
     # tokens, eval_count = output tokens. Best-effort — 0 if the server
     # doesn't report them (e.g. a non-Ollama /api/generate-compatible backend).
@@ -70,16 +77,23 @@ def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 20.0) -> Loc
         self_reported_confidence=confidence,
         input_tokens=int(data.get("prompt_eval_count", 0) or 0),
         output_tokens=int(data.get("eval_count", 0) or 0),
+        truncated=data.get("done_reason") == "length",
     )
 
 
-def _extract_confidence(text: str) -> Optional[float]:
-    import re
+_CONFIDENCE_RE = re.compile(r"\**CONFIDENCE\**:?\**\s*:?\s*([01](?:\.\d+)?)")
 
-    m = re.search(r"CONFIDENCE:\s*([01](?:\.\d+)?)", text)
+
+def strip_confidence_line(text: str) -> str:
+    return _CONFIDENCE_RE.sub("", text).rstrip()
+
+
+def _extract_confidence(text: str) -> Optional[float]:
+    matches = _CONFIDENCE_RE.findall(text)
+    m = matches[-1] if matches else None
     if m:
         try:
-            return max(0.0, min(1.0, float(m.group(1))))
+            return max(0.0, min(1.0, float(m)))
         except ValueError:
             return None
     return None
@@ -98,7 +112,7 @@ local_llm_breaker = CircuitBreaker(failure_threshold=5, reset_after_s=30.0)
 
 
 async def call_local_llm_async(
-    spec: ModelSpec, prompt: str, timeout_s: float = 20.0, max_attempts: int = 2
+    spec: ModelSpec, prompt: str, timeout_s: float = 45.0, max_attempts: int = 2
 ) -> LocalLLMResponse:
     async def attempt():
         return await asyncio.to_thread(call_local_llm, spec, prompt, timeout_s)
