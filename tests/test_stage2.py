@@ -21,6 +21,7 @@ from alr.pipeline import Pipeline
 from alr.registry import DEFAULT_CONFIG_PATH, ModelRegistry
 from alr.router import AdaptiveRouter
 from alr.validator import Validator, agreement_score, is_repetitive, parses_as_json
+from tests.helpers import trust_local
 
 
 def _analyze(task, **kw):
@@ -76,13 +77,13 @@ class TestClassification(unittest.TestCase):
     def test_router_reasons_include_classification_evidence(self):
         env = TaskEnvelope(task="Summarize these deployment logs")
         f = TaskAnalyzer().analyze(env)
-        d = AdaptiveRouter(ModelRegistry()).route(env, f)
+        d = AdaptiveRouter(trust_local(ModelRegistry())).route(env, f)
         self.assertTrue(any("classified as 'summarization'" in r for r in d.reason))
 
 
 class TestValidation(unittest.TestCase):
     def setUp(self):
-        self.v = Validator(ModelRegistry())
+        self.v = Validator(trust_local(ModelRegistry()))
 
     def _check(self, text, category="summarization", conf=0.95, **kw):
         return self.v.validate_local_result(text, "local-coder", category, conf, **kw)
@@ -121,7 +122,7 @@ class TestValidation(unittest.TestCase):
         self.assertTrue(any("capped" in x for x in r.reasons))
 
     def test_low_self_report_counts_more_than_high(self):
-        prior = ModelRegistry().expected_quality("local-coder", "summarization")
+        prior = trust_local(ModelRegistry()).expected_quality("local-coder", "summarization")
         low = self._check("A clear, specific answer about the logs.", conf=prior - 0.4)
         high = self._check("A clear, specific answer about the logs.", conf=min(1.0, prior + 0.4))
         self.assertGreater(prior - low.confidence, high.confidence - prior)
@@ -154,6 +155,7 @@ class TestPipelineStage2(unittest.TestCase):
         self.tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         self.tmp_db.close()
         self.pipeline = Pipeline(db_path=self.tmp_db.name)
+        trust_local(self.pipeline.registry)
 
     def tearDown(self):
         os.unlink(self.tmp_db.name)
@@ -164,7 +166,7 @@ class TestPipelineStage2(unittest.TestCase):
         mock_local.side_effect = LocalLLMUnavailable("ollama down")
         mock_frontier.return_value = FrontierLLMResponse(text="Summary.", raw={}, input_tokens=10, output_tokens=5)
         result = self.pipeline.run(TaskEnvelope(task="Summarize these deployment logs"))
-        self.assertEqual(result.route, RouteTier.FRONTIER)
+        self.assertEqual(result.route, RouteTier.CHEAP)
         self.assertTrue(result.escalated)
         self.assertEqual(result.escalation_reason, "local model unavailable")
 
@@ -201,7 +203,9 @@ class TestPipelineStage2(unittest.TestCase):
         yaml.safe_dump(cfg, tmp_cfg)
         tmp_cfg.close()
         self.addCleanup(os.unlink, tmp_cfg.name)
-        return Pipeline(registry_path=tmp_cfg.name, db_path=self.tmp_db.name)
+        pipeline = Pipeline(registry_path=tmp_cfg.name, db_path=self.tmp_db.name)
+        trust_local(pipeline.registry)
+        return pipeline
 
     @mock.patch("alr.pipeline.call_local_llm")
     def test_self_consistency_samples_drawn_only_when_borderline(self, mock_local):
@@ -230,7 +234,7 @@ class TestPipelineStage2(unittest.TestCase):
         mock_local.side_effect = down
         mock_frontier.side_effect = ok
         result = asyncio.run(self.pipeline.run_async(TaskEnvelope(task="Summarize these logs")))
-        self.assertEqual(result.route, RouteTier.FRONTIER)
+        self.assertEqual(result.route, RouteTier.CHEAP)
         self.assertTrue(result.escalated)
 
 

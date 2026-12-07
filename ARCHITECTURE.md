@@ -13,22 +13,27 @@ it**, with automatic escalation if that tier's answer looks unreliable:
 ```mermaid
 flowchart TD
     A[Task in] --> B{Tier 0: matches a\ndeterministic tool pattern?}
-    B -- yes --> T0[Run tool directly\ngit / grep / parse / tests\ncost: $0]
+    B -- yes --> T0[Run tool directly\nmaths / dates / text / git / files\ncost: $0]
     B -- no --> C{privacy = restricted?}
     C -- yes --> D[Local model only\nnever leaves this machine]
-    C -- no --> E{high risk, complex, predicted hard,\ntoo big for the local model, or\nlocal could never pass?}
-    E -- yes --> F[Frontier tier\nClaude]
-    E -- no --> G[Local tier\nOllama]
+    C -- no --> E{high risk or very complex?}
+    E -- yes --> F[Frontier tier\nClaude Sonnet]
+    E -- no --> E2{predicted hard, too big for the\nlocal model, or local could never pass?}
+    E2 -- yes --> Q[Cheap tier\nClaude Haiku]
+    E2 -- no --> G[Local tier\nOllama]
+    Q --> R{Error, refusal, cut off\nor invalid JSON?}
+    R -- yes --> F
+    R -- no --> N
     G --> H{Local call succeeded?}
-    H -- no --> F
+    H -- no --> Q
     H -- yes --> I[Validator scores confidence:\nregistry prior + self-report + hedge-language]
     I --> J{Confidence below\nthreshold?}
-    J -- yes, escalate --> F
+    J -- yes, escalate --> Q
     J -- no --> K[Return local result]
     D --> L{Local call succeeded?}
     L -- no --> M[Fail closed\nsuccess=False, never escalate\nprivacy is a hard constraint]
     L -- yes --> K
-    F --> N[Return frontier result]
+    F --> N[Return Claude's result]
     T0 --> O[Trace store]
     K --> O
     N --> O
@@ -36,13 +41,17 @@ flowchart TD
     O --> P[_compute_savings\nbaseline_cost / cost_saved / tokens_saved]
 ```
 
-Three tiers, cheapest first:
+If Claude can't be reached, tasks that were not high risk or very complex get
+the local model's answer with a warning.
+
+Four tiers, cheapest first:
 
 | Tier | What runs | Typical cost |
 |---|---|---|
-| **0 — Tool** | Deterministic code: `git status`, `grep`, JSON/CSV parsing, test runner | $0, always |
+| **0 — Tool** | Deterministic code: calculator, dates, text, git, files, system info | $0, always |
 | **1 — Local** | A model you run yourself via Ollama | $0 (your own compute) |
-| **2 — Frontier** | Claude, via the `claude` CLI (your subscription) or the raw API | Real cost, only when needed |
+| **Cheap** | Claude Haiku, same connector as Tier 2 | About $0.001 a task |
+| **2 — Frontier** | Claude Sonnet, via the `claude` CLI (your subscription) or the raw API | Real cost, only when needed |
 
 ## Module layering
 
@@ -52,7 +61,9 @@ Each module only depends on the ones below it — swap any single piece
 ```mermaid
 flowchart BT
     models[models.py\ncore dataclasses] --> registry[registry.py\nmodels.yaml loader]
-    registry --> tools[tools.py\nTier 0]
+    quick_tools[quick_tools.py\nmaths, dates, text] --> tools[tools.py\nTier 0]
+    quick_tools --> commands[commands.py\nrequest matching]
+    commands --> analyzer
     registry --> local_llm[local_llm.py\nTier 1: Ollama]
     registry --> frontier_llm[frontier_llm.py\nTier 2: Claude CLI / API]
     rules[rules.py\nkeyword tables] --> classifier[classifier.py\ncategory + P hard]
@@ -90,7 +101,7 @@ flowchart BT
    are sure, otherwise the trained classifier does. The classifier also
    predicts whether the task is too hard for the local model. A Tier-0
    pattern match short-circuits everything else.
-2. **Route** (`router.py`) — picks tool / local / frontier per the flowchart
+2. **Route** (`router.py`) — picks tool / local / cheap / frontier per the flowchart
    above.
 3. **Check policy** (`policy.py`) — high-risk patterns (`git push`,
    `drop table`, secrets access, ...) get denied or require an
@@ -107,7 +118,8 @@ flowchart BT
 5. **Validate + escalate** (`validator.py`) — a successful local result
    gets a blended confidence score (registry prior + the model's own
    self-report + hedge-language detection). Below threshold, the *same
-   task* is re-run on frontier. The trace keeps the original route and
+   task* is re-run on the cheap tier, and from there on frontier if that
+   answer is definitely broken. The trace keeps the original route and
    model, marks it `escalated`, and stores the re-run's cost and outcome.
    An unreachable local model escalates the same way.
 6. **Compute savings** (`pipeline.py::_compute_savings`) — what the

@@ -26,6 +26,7 @@ class ModelSpec:
     privacy: str  # "high" (local-only) | "cloud"
     endpoint: Optional[str] = None  # required for local providers (e.g. Ollama)
     transport: Optional[str] = None  # frontier only: "cli" | "api"; None = use ALR_FRONTIER_TRANSPORT env (default "cli")
+    tier: Optional[str] = None  # cloud only: "cheap" = try before the frontier model
     context_window: int = 8192  # local only: requested as Ollama's num_ctx
     # Optional split rates; unset falls back to the blended cost_per_1k_tokens.
     input_cost_per_1k: Optional[float] = None
@@ -61,6 +62,7 @@ class ModelRegistry:
                 privacy=cfg.get("privacy", "cloud"),
                 endpoint=endpoint,
                 transport=cfg.get("transport"),
+                tier=cfg.get("tier"),
                 context_window=int(cfg.get("context_window", 8192)),
                 input_cost_per_1k=cfg.get("input_cost_per_1k"),
                 output_cost_per_1k=cfg.get("output_cost_per_1k"),
@@ -80,6 +82,16 @@ class ModelRegistry:
 
     def cloud_capable_models(self) -> List[ModelSpec]:
         return [m for m in self._models.values() if m.privacy == "cloud"]
+
+    def frontier_models(self) -> List[ModelSpec]:
+        """Full-strength cloud models; a lone cheap one has to stand in."""
+        cloud = self.cloud_capable_models()
+        return [m for m in cloud if m.tier != "cheap"] or cloud
+
+    def cheap_models(self) -> List[ModelSpec]:
+        """Low-cost cloud models that have a stronger one behind them."""
+        frontier = self.frontier_models()
+        return [m for m in self.cloud_capable_models() if m not in frontier]
 
     def expected_quality(self, model_name: str, category: str) -> float:
         """Prior quality estimate for a model on a task category.

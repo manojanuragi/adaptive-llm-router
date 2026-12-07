@@ -26,7 +26,8 @@ from alr.pipeline import Pipeline
 from alr.policy import PolicyDecision, PolicyEngine
 from alr.registry import ModelRegistry
 from alr.retry import CircuitBreaker
-from alr.router import local_prompt_chars
+from alr.router import AdaptiveRouter, local_prompt_chars
+from tests.helpers import trust_local
 from tests.test_api import _ApiTestCaseBase
 
 
@@ -39,6 +40,7 @@ class PipelineCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.pipeline = Pipeline(db_path=os.path.join(tmp.name, "t.db"))
+        trust_local(self.pipeline.registry)
 
 
 class TestTools(unittest.TestCase):
@@ -54,7 +56,7 @@ class TestTools(unittest.TestCase):
                     leaked = str(e)
                 self.assertNotIn("SECRET_TOKEN", leaked)
                 self.assertIn("needle", tools.grep_search({"pattern": "needle"}))
-                self.assertEqual(tools.grep_search({"pattern": "absent"}), "")
+                self.assertEqual(tools.grep_search({"pattern": "absent"}), "no matches in Python files")
 
     def test_failed_command_is_not_reported_as_success(self):
         with tempfile.TemporaryDirectory() as ws, mock.patch.object(tools, "WORKSPACE_ROOT", Path(ws)):
@@ -168,20 +170,21 @@ class TestRouting(PipelineCase):
         env = TaskEnvelope(task=task, **kw)
         return self.pipeline.router.route(env, self.pipeline.analyzer.analyze(env))
 
-    def test_held_out_tasks_route_better_than_the_rules_did(self):
-        """Floors sit below the measured values; the old rules-only router
-        sent 14% of all hard tasks to the frontier tier."""
-        with open(ROOT / "training" / "data" / "tasks.jsonl") as f:
-            rows = [r for r in map(json.loads, f) if r["split"] == "test"]
-        sent = {True: [], False: []}
-        for r in rows:
-            sent[r["difficulty"] == "hard"].append(self._route(r["task"]).route == RouteTier.FRONTIER)
-        self.assertGreater(sum(sent[True]) / len(sent[True]), 0.70)
-        self.assertLess(sum(sent[False]) / len(sent[False]), 0.50)
+    def test_bad_local_answers_rarely_reach_the_user(self):
+        """Against graded answers on held-out tasks (1 of 78 when measured;
+        13 with the guessed scores used before)."""
+        data = ROOT / "training" / "data"
+        good = {o["id"]: o["judge_acceptable"] for o in map(json.loads, (data / "outcomes.jsonl").read_text().splitlines())}
+        rows = [r for r in map(json.loads, (data / "tasks.jsonl").read_text().splitlines()) if r["split"] == "test"]
+        router = AdaptiveRouter(ModelRegistry())  # shipped scores, not the trusted ones
+        envs = [(r["id"], TaskEnvelope(task=r["task"])) for r in rows]
+        kept_bad = [i for i, e in envs
+                    if router.route(e, self.pipeline.analyzer.analyze(e)).route == RouteTier.LOCAL and not good[i]]
+        self.assertLessEqual(len(kept_bad), 3)
 
     def test_input_too_big_for_the_local_window_goes_to_frontier(self):
         big = {"context_text": "word " * 20_000}
-        self.assertEqual(self._route("Summarize this", payload=big).route, RouteTier.FRONTIER)
+        self.assertEqual(self._route("Summarize this", payload=big).route, RouteTier.CHEAP)
 
     def test_restricted_oversized_input_stays_local_with_a_marked_gap(self):
         env = TaskEnvelope(task="Summarize this", privacy=Privacy.RESTRICTED, payload={"context_text": "word " * 20_000})
@@ -194,7 +197,7 @@ class TestRouting(PipelineCase):
 
     def test_local_is_skipped_when_it_could_never_be_accepted(self):
         decision = self._route("fix this", task_type="debugging")
-        self.assertEqual(decision.route, RouteTier.FRONTIER)
+        self.assertEqual(decision.route, RouteTier.CHEAP)
 
     def test_analyzer_works_without_an_exported_model(self):
         analyzer = TaskAnalyzer()

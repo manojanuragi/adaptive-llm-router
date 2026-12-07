@@ -15,12 +15,14 @@ from alr.local_llm import LocalLLMResponse
 from alr.frontier_llm import FrontierLLMResponse
 from alr.models import RouteTier, TaskEnvelope
 from alr.pipeline import Pipeline
+from tests.helpers import trust_local
 
 
 class TestPipeline(unittest.TestCase):
     def setUp(self):
         self.tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         self.pipeline = Pipeline(db_path=self.tmp_db.name)
+        trust_local(self.pipeline.registry)
 
     def tearDown(self):
         os.unlink(self.tmp_db.name)
@@ -55,7 +57,7 @@ class TestPipeline(unittest.TestCase):
             raw={}, input_tokens=500, output_tokens=50,
         )
         result = self.pipeline.run(TaskEnvelope(task="Summarize these deployment logs"))
-        self.assertEqual(result.route, RouteTier.FRONTIER)
+        self.assertEqual(result.route, RouteTier.CHEAP)
         self.assertTrue(result.escalated)
         mock_local.assert_called_once()
         mock_frontier.assert_called_once()

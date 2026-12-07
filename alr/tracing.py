@@ -97,6 +97,7 @@ _INDEXES = [
 _SUMMARY_SQL = """
 SELECT COUNT(*) AS total,
     SUM(CASE WHEN selected_route = 'frontier' THEN 1 ELSE 0 END) AS frontier,
+    SUM(CASE WHEN selected_route = 'cheap' THEN 1 ELSE 0 END) AS cheap,
     SUM(CASE WHEN selected_route = 'local' THEN 1 ELSE 0 END) AS local,
     SUM(CASE WHEN selected_route = 'tool' THEN 1 ELSE 0 END) AS tool,
     SUM(CASE WHEN escalated <> 0 THEN 1 ELSE 0 END) AS escalated,
@@ -149,6 +150,7 @@ class _TraceQueries:
         return {
             "total_requests": total,
             "frontier_requests": int(r["frontier"]),
+            "cheap_requests": int(r["cheap"]),
             "local_requests": int(r["local"]),
             "tool_requests": int(r["tool"]),
             "escalation_rate": round(int(r["escalated"]) / total, 3),

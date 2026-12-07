@@ -22,6 +22,7 @@ from alr.policy import PolicyDecision, PolicyEngine
 from alr.rate_limit import TokenBucketRateLimiter
 from alr.retry import CircuitBreaker, CircuitOpenError, retry_async, retry_sync
 from alr.tools import UnsafePathError, _safe_path
+from tests.helpers import trust_local
 
 
 class TestPolicyEngine(unittest.TestCase):
@@ -220,6 +221,7 @@ class TestAsyncPipeline(unittest.TestCase):
     def setUp(self):
         self.tmp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
         self.pipeline = Pipeline(db_path=self.tmp_db.name)
+        trust_local(self.pipeline.registry)
 
     def tearDown(self):
         os.unlink(self.tmp_db.name)
@@ -251,7 +253,7 @@ class TestAsyncPipeline(unittest.TestCase):
         mock_local.side_effect = fake_local
         mock_frontier.side_effect = fake_frontier
         result = asyncio.run(self.pipeline.run_async(TaskEnvelope(task="Summarize these deployment logs")))
-        self.assertEqual(result.route, RouteTier.FRONTIER)
+        self.assertEqual(result.route, RouteTier.CHEAP)
         self.assertTrue(result.escalated)
 
     def test_denied_task_async(self):

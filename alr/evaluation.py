@@ -214,7 +214,7 @@ def compute_evaluation_metrics(
 
     local_rows = by_route.get("local", [])
     frontier_rows = by_route.get("frontier", [])
-    llm_rows = local_rows + frontier_rows  # model-executing tiers only, excludes tool tier
+    llm_rows = local_rows + by_route.get("cheap", []) + frontier_rows  # model-executing tiers only, excludes tool tier
 
     local_success_rate = _safe_div(sum(1 for r in local_rows if r["success"]), len(local_rows))
     frontier_success_rate = _safe_div(sum(1 for r in frontier_rows if r["success"]), len(frontier_rows))
@@ -381,7 +381,7 @@ def _forced_route(pipeline, tier: RouteTier):
         if decision.route == RouteTier.TOOL:
             return decision
         candidates = (
-            registry.local_only_models() if tier == RouteTier.LOCAL else registry.cloud_capable_models()
+            registry.local_only_models() if tier == RouteTier.LOCAL else registry.frontier_models()
         )
         if not candidates:
             return decision  # nothing to force onto, keep the original decision

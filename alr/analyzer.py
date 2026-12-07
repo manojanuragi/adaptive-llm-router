@@ -32,6 +32,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from .classifier import load_default_classifier
+from .commands import match_command
 from .models import TaskEnvelope, TaskFeatures
 from .rules import (  # noqa: F401 - some names are re-exported for callers
     CATEGORY_KEYWORDS,
@@ -51,6 +52,8 @@ AMBIGUITY_THRESHOLD = 0.6
 
 # Rules pick the category when at least this sure; otherwise the classifier.
 RULES_DECIDE_AT = AMBIGUITY_THRESHOLD
+# Tools that are useless without this payload field: without it, a model answers.
+TOOL_NEEDS = {"grep_search": "pattern", "json_parse": "raw", "csv_parse": "raw"}
 # Categories with at least this base complexity effectively mean "frontier"
 # (the local model can't pass validation for them), so a weak guess at one is
 # treated as general_reasoning: "What is the capital of France?" must not go
@@ -84,9 +87,9 @@ class TaskAnalyzer:
 
         # 1) Tier-0 tool match takes priority — "prefer deterministic tools
         #    whenever possible" (section 5) — but only for command-shaped tasks.
-        tool = self._match_tool(text, words)
+        tool = self._match_tool(raw, text, words, envelope.payload)
         if tool:
-            tool_name, category = tool
+            tool_name, category, tool_args = tool
             return TaskFeatures(
                 category=category,
                 complexity=0.0,
@@ -94,6 +97,7 @@ class TaskAnalyzer:
                 context_size=envelope.context_tokens,
                 is_code=True,
                 matched_tool=tool_name,
+                tool_args=tool_args,
                 classification_confidence=1.0,
                 signals=[f"tool pattern matched: {tool_name}"],
             )
@@ -175,12 +179,15 @@ class TaskAnalyzer:
             predicted_hard=predicted_hard,
         )
 
-    def _match_tool(self, text: str, words: int) -> Optional[Tuple[str, str]]:
+    def _match_tool(self, raw: str, text: str, words: int, payload: dict) -> Optional[Tuple[str, str, dict]]:
+        command = match_command(raw, payload)
+        if command:
+            return command[0], "tool_execution", command[1]
         if words > TOOL_MAX_WORDS or TOOL_BLOCKERS.search(text):
             return None
         for pattern, tool_name, category in TOOL_PATTERNS:
-            if re.search(pattern, text):
-                return tool_name, category
+            if re.search(pattern, text) and (tool_name not in TOOL_NEEDS or payload.get(TOOL_NEEDS[tool_name])):
+                return tool_name, category, {}
         return None
 
     def _classify(self, text: str, declared_type: Optional[str]) -> Tuple[str, float, float, List[str]]:

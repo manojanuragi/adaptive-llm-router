@@ -18,6 +18,7 @@ from alr.registry import ModelRegistry
 from alr.router import AdaptiveRouter
 from alr.tools import run_tool
 from alr.validator import Validator
+from tests.helpers import trust_local
 
 
 class TestAnalyzer(unittest.TestCase):
@@ -51,7 +52,7 @@ class TestAnalyzer(unittest.TestCase):
 
 class TestRouter(unittest.TestCase):
     def setUp(self):
-        self.registry = ModelRegistry()
+        self.registry = trust_local(ModelRegistry())
         self.router = AdaptiveRouter(self.registry)
         self.analyzer = TaskAnalyzer()
 
@@ -95,7 +96,7 @@ class TestRouter(unittest.TestCase):
 
 class TestValidator(unittest.TestCase):
     def setUp(self):
-        self.validator = Validator(ModelRegistry())
+        self.validator = Validator(trust_local(ModelRegistry()))
 
     def test_confident_clean_output_not_escalated(self):
         v = self.validator.validate_local_result(

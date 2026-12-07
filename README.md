@@ -4,7 +4,7 @@
 See "How reliable is the routing?" for what is and isn't proven.
 
 A router (keyword rules plus a small trained classifier) that sends each task to the cheapest tier that can
-handle it — **deterministic tool → local LLM → frontier LLM (Claude)** —
+handle it — **deterministic tool → local LLM → cheap cloud LLM (Claude Haiku) → frontier LLM (Claude Sonnet)** —
 with confidence-based escalation, a context firewall, trace logging, a
 full evaluation-metrics framework (sections 16–18), and horizontal
 autoscaling support.
@@ -16,8 +16,9 @@ autoscaling support.
 | Task Analyzer (keyword rules + learned classifier) | ✅ real, tested — word-boundary weighted rules, classification confidence, explainable complexity modifiers, guarded Tier-0 matching; see "Stage 2" below |
 | Model Registry (YAML-backed) | ✅ real, tested |
 | Router | ✅ real, tested — skips the local model when a task looks too hard, doesn't fit its context window, or could never pass validation |
-| Tier 0 deterministic tools (git, grep, json/csv parse, tests) | ✅ real, tested, path-sandboxed; git/grep/ls/tests are off over HTTP unless `ALR_API_WORKSPACE_TOOLS=1` |
+| Tier 0 deterministic tools (28: calculator, units, dates, text, files, git, system...) | ✅ real, tested, path-sandboxed; see "Everyday tools". Tools that touch files, git or the machine are off over HTTP unless `ALR_API_WORKSPACE_TOOLS=1` |
 | Tier 1 local LLM connector (Ollama) | ✅ real code, sync + async, retry/circuit-breaker; tried live with `llama3.2:3b` |
+| Cheap cloud tier (Claude Haiku, `tier: cheap` in `models.yaml`) | ✅ real, tested, tried live; same connector as Tier 2 |
 | Tier 2 frontier LLM connector (Claude) | ✅ real code, sync + async, retry/circuit-breaker; **two selectable transports** — shell out to the `claude` CLI, billed against your Claude Pro/Max subscription (interactive `claude login`, or headless via `CLAUDE_CODE_OAUTH_TOKEN`), or call the raw Anthropic Messages API directly (optional, `ANTHROPIC_API_KEY`) — see "Two ways to run Tier 2" below |
 | Token/cost savings tracking (per response + rolled up) | ✅ real, tested — `Pipeline._compute_savings()`; see "Token & cost savings tracking" below |
 | Scheduled savings benchmark, committed to git every 6h | ✅ real — `.github/workflows/benchmark.yml` + `benchmarks/record_savings.py`; see "Scheduled savings benchmark" below |
@@ -36,48 +37,65 @@ autoscaling support.
 | Model competition, router memory, dynamic model marketplace | ❌ not built — "Advanced Features" in the doc, intentionally deferred |
 | Approval-workflow UI (Slack/queue/human-in-the-loop) | ❌ not built — `PolicyEngine.approval_callback` is a hook for you to wire up |
 
-180 tests, run with `python3 -m unittest discover -s tests -v`. They need
+190 tests, run with `python3 -m unittest discover -s tests -v`. They need
 `pip install -r requirements.txt` but no network, API keys or model server.
 Three use real Redis/Postgres and skip themselves when those aren't reachable
 (see "Testing the autoscaling path" below); CI runs all of them.
 
 ## How reliable is the routing?
 
-Measured on the 78 held-out tasks in `training/data/tasks.jsonl` (none were
-used to train the model or pick its cutoffs):
+All 312 tasks in `training/data/tasks.jsonl` were answered by `llama3.2:3b`
+and graded 0-10 by Claude Sonnet (7+ counts as good enough). Claude Haiku 5.5
+answered 40 of the held-out tasks, graded the same way:
 
-| | Keyword rules only (before) | Rules + classifier (now) |
+| Good enough | `llama3.2:3b`, all 312 | `llama3.2:3b`, same 40 | Claude Haiku 5.5, 40 |
+|---|---|---|---|
+| Easy | 69 of 104 | 13 of 17 | 16 of 17 |
+| Medium | 31 of 104 | 7 of 10 | 9 of 10 |
+| Hard | 8 of 104 | 1 of 13 | 13 of 13 |
+| **All** | **108 (35%)** | **21 (53%)** | **38 (95%)** |
+
+Haiku averaged $0.0008 per task at API prices and took about 3 seconds.
+
+So `models.yaml` now holds the local model's measured scores (from the
+training split) instead of guesses. On the 78 held-out tasks:
+
+| First stop | Guessed scores | Measured scores (now) |
 |---|---|---|
-| Correct category | 35%* | 55% |
-| Hard tasks sent straight to the frontier model | 14%* | 92% (24 of 26) |
-| Easy/medium tasks sent to the frontier model | 4%* | 42% (22 of 52) |
+| Local, good answer | 19 | 2 |
+| Local, bad answer | 13 | 1 |
+| Claude Haiku | 41 | 70 |
+| Claude Sonnet | 5 | 5 |
 
-\* over all 312 tasks; the rules were never trained on any of them.
+In practice the local model now handles data extraction, `privacy=restricted`
+tasks, and outages: if Claude can't be reached, you get the local answer with a
+warning. Limits:
 
-The router now errs toward quality: few hard tasks reach the small local
-model, at the cost of paying for some that it could have handled. Limits:
+- The tasks are synthetic, and the grader is also a Claude model.
+- 40 tasks are too few to rate Haiku per category, so it gets 0.90 everywhere.
+- Only definite failures (error, empty, refusal, cut off, invalid JSON) move a
+  Haiku answer up to Sonnet. A wrong but well-formed answer is not caught.
+- The classifier is still trained on difficulty labels, not these outcomes. It
+  matters less now: "too hard for local" leads to Haiku, not Sonnet.
+- A different local model needs its own labels: move `outcomes.jsonl` away, run
+  `training/label_outcomes.py`, then update its scores in `models.yaml`.
 
-- **A first live trial disagreed with it.** Ten random tasks went to
-  `llama3.2:3b`, with Claude grading the answers; nine were scored:
+## Everyday tools
 
-  | Local answer | Tasks | What the router does with them |
-  |---|---|---|
-  | Good enough (score 7+) | 6 | Sends 5 to Claude, so pays needlessly |
-  | Not good enough | 3 | Sends 1 to Claude, tries 2 locally; validation catches 1 of those |
+Free, instant and exact, with no model involved. `alr "list tools"` shows all 28.
 
-  That is far too few tasks to conclude much, but it suggests difficulty
-  labels are a poor stand-in for what the local model can really do. All three
-  debugging answers were good, for example, and the guessed scores in
-  `models.yaml` never let debugging stay local.
-- **Labelling all 312 tasks with real outcomes began on 2026-12-07.** The
-  shipped classifier does not use those labels yet. It will be replaced only
-  if a retrained one does better on held-out tasks.
-- The tasks are synthetic and "hard" is the author's label, not a measured
-  outcome. Run `training/label_outcomes.py` (one Claude call per task), then
-  `training/train_router.py`, to train on judged local-model answers.
-- Very short prompts give the classifier little to go on.
-- To trade cost against quality, change `TARGET_HARD_RECALL` in
-  `training/train_router.py` and retrain.
+| Kind | Examples |
+|---|---|
+| Numbers | `what is 15% of 240`, `convert 10 km to miles` |
+| Dates | `what time is it in Tokyo`, `how many days until 25 December` |
+| Text | `count words: ...`, `uppercase: ...`, `sha256: ...`, `extract emails from: ...`, `format json: {...}` |
+| Random | `generate a password`, `generate a uuid` |
+| Git | `which branch am I on`, `last 5 commits`, `what changed` |
+| Files | `read README.md`, `find all .yaml files`, `grep TaskEnvelope` (Python files) |
+| This computer | `disk space`, `what is running on port 8000`, `docker ps` |
+
+A rule must match the whole request, so "what is 24/7" still goes to a model.
+Text tools also accept `--context-file`. `run tests` needs policy approval.
 
 ## Stage 2: classification & validation upgrades
 
@@ -190,7 +208,8 @@ subscription instead of raw API usage:
 Shells out to the `claude` CLI (Claude Code) in non-interactive print mode:
 
 ```
-claude -p --output-format json --model claude-sonnet-5 --restricted   # task text on stdin
+claude -p --output-format json --model claude-sonnet-5 --restricted \
+  --tools "" --system-prompt "You are a helpful assistant. ..."   # task text on stdin
 ```
 
 The task goes over stdin, never as an argument, so a task starting with `--`
@@ -198,8 +217,9 @@ can't be read as a CLI option. The command runs in an empty temporary
 directory so it doesn't load this project's `CLAUDE.md` or `.mcp.json`.
 `--restricted` needs a recent Claude Code (2.1.337 works), which needs Node 22.
 
-`--restricted` disables Claude Code's own Bash/file tools so each call is
-a plain single-turn completion, not an agent run. The CLI's JSON output
+`--restricted` and `--tools ""` switch off Claude Code's own tools, so each
+call is a plain completion, not an agent run. With the short system prompt
+that also cuts the CLI's overhead from about 15,600 tokens a call to 630. The CLI's JSON output
 reports `total_cost_usd` directly, which `pipeline.py` uses as the
 authoritative cost for that call (falling back to the registry's blended
 `cost_per_1k_tokens` estimate only if that field is ever missing). This
@@ -278,10 +298,12 @@ alr/
   rules.py        Keyword tables shared by the analyzer and classifier
   classifier.py   Learned task classifier — category + P(hard), pure Python
   analyzer.py     Task Analyzer — combines rules and classifier (section 8)
-  tools.py        Tier 0 — deterministic tools: git, grep, test runner, parsers (path-sandboxed)
+  commands.py     Recognises everyday requests and reads tool arguments out of them
+  quick_tools.py  Tier 0 — calculator, units, dates, text (no files, network or subprocesses)
+  tools.py        Tier 0 — git, files, grep, system info, test runner, parsers (path-sandboxed)
   local_llm.py    Tier 1 — Ollama connector, sync + async (stdlib urllib, no SDK dependency)
   frontier_llm.py Tier 2 — dual transport: Claude CLI (subprocess) or raw Anthropic API (urllib), sync + async; see "Two ways to run Tier 2"
-  router.py       Adaptive Routing Engine — picks tool / local / frontier (section 9)
+  router.py       Adaptive Routing Engine — picks tool / local / cheap / frontier (section 9)
   validator.py    Confidence scoring + escalation decision (section 10)
   context.py      Context firewall — full text, except long logs (sections 12, 23)
   policy.py       Policy engine — deny/require-approval on high-risk operations (section 21)
@@ -336,19 +358,21 @@ touching the rest.
    possible."
 2. **Privacy is a hard constraint.** `privacy=restricted` never reaches a
    cloud model, regardless of complexity (section 20).
-3. **These go straight to frontier:** high risk or rule-based complexity of
-   0.80 or more; tasks the classifier predicts are too hard; input too big
-   for the local model's context window; and categories where the local
-   model could never reach the confidence threshold.
-4. **Everything else defaults to local-first,** then gets validated after
-   execution.
-5. **Escalation:** the local model is prompted to self-report a confidence
-   score; combined with a registry prior and hedge-language detection
-   (`"I'm not sure"`, `"it's hard to say"`, etc.), if the blended confidence
-   falls below `escalation.confidence_threshold` (default 0.70 in
-   `models.yaml`), the *same task* is re-routed to frontier automatically —
-   this is the pipeline's core value proposition and it's tested in
-   `test_pipeline.py::test_low_confidence_local_result_escalates_to_frontier`.
+3. **These go straight to frontier (Sonnet):** high risk, or rule-based
+   complexity of 0.80 or more.
+4. **These skip the local model and go to the cheap tier (Haiku):** tasks the
+   classifier predicts are too hard; input too big for the local model's
+   context window; and categories where its measured score could never reach
+   the confidence threshold (currently all but data extraction).
+5. **Everything else is tried locally,** then scored: self-reported confidence,
+   the registry prior and hedging language. Below the threshold, the same task
+   goes to the cheap tier.
+6. **Cheap to frontier:** a failed call, empty answer, refusal, cut-off answer
+   or invalid JSON is retried on Sonnet. The reported cost includes both calls.
+7. **Claude unreachable:** the local model answers, with a warning in
+   `escalation_reason`. Tasks from step 3 fail instead.
+
+Remove `claude-haiku` from `models.yaml` to go back to local → frontier.
 
 ## Evaluation Metrics
 
@@ -715,7 +739,7 @@ curl -X POST localhost:8000/execute \
 | `ALR_API_KEYS` | required | Comma-separated API keys, each optionally `key:name`. The API refuses to start without it, or with a placeholder key. |
 | `ALR_ALLOW_NO_AUTH` | unset | `1` runs without auth. Local development only. |
 | `ALR_DAILY_BUDGET_USD` | `0` (off); `5` in compose/k8s | Frontier spend cap per caller per UTC day. Requests already in flight can overshoot it, and on the `api` transport it relies on the rates in `models.yaml`, so also set a limit on your Anthropic account. |
-| `ALR_API_WORKSPACE_TOOLS` | unset (denied) | `1` lets API callers use the git/grep/ls/test tools on `ALR_WORKSPACE_ROOT`. Every key can then read that directory's Python files. |
+| `ALR_API_WORKSPACE_TOOLS` | unset (denied) | `1` lets API callers use the git, file, system and test tools. Every key can then read that directory (except hidden files and likely credentials), its git history, and basic facts about the machine. |
 | `ALR_REQUEST_TIMEOUT_S` | `180` | Total time per request across all tiers and retries. Keep the proxy timeout above it. |
 | `ALR_FRONTIER_MAX_TOKENS` | `8192` | Output cap per frontier call (`api` transport). Responses report `truncated`. |
 | `ALR_MAX_CONCURRENT_CALLS` | `32` | Worker threads for model calls, per replica. |
@@ -724,7 +748,7 @@ curl -X POST localhost:8000/execute \
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Optional — headless auth for the default `cli` transport (from `claude setup-token`), billed against your Claude Pro/Max subscription. Not needed if you have an interactive `claude login` session instead. |
 | `ANTHROPIC_API_KEY` | unset | Optional — only used when `ALR_FRONTIER_TRANSPORT=api`. Not required for the default `cli` transport, interactive or headless. |
 | `DATABASE_URL` | unset (uses SQLite) | Postgres DSN — switches `build_trace_store()` to `PostgresTraceStore` (see limitations above). |
-| `ALR_WORKSPACE_ROOT` | `.` | Root that Tier-0 filesystem tools (git/grep/ls) are sandboxed to. |
+| `ALR_WORKSPACE_ROOT` | `.` | Root that Tier-0 git and file tools are sandboxed to. |
 | `ALR_MAX_BODY_BYTES` | `200000` | Max request body size. |
 | `ALR_RATE_LIMIT_CAPACITY` | `60` | Token bucket burst capacity per API key. |
 | `ALR_RATE_LIMIT_REFILL_PER_S` | `1.0` | Steady-state requests/sec per API key. |
@@ -733,7 +757,10 @@ curl -X POST localhost:8000/execute \
 ### Upgrading from an earlier version
 
 - `ALR_API_KEYS` is required; use `ALR_ALLOW_NO_AUTH=1` for local development.
-- git/grep/ls/test tools are denied over HTTP unless `ALR_API_WORKSPACE_TOOLS=1`.
+- **More tasks now leave your machine.** The local model's scores are measured,
+  so most tasks go to Claude Haiku. Use `privacy=restricted` to keep one local.
+- `route` can now be `cheap`, and `/metrics` has `cheap_requests`.
+- git, file, system and test tools are denied over HTTP unless `ALR_API_WORKSPACE_TOOLS=1`.
 - Docker Compose binds to localhost, always uses the Anthropic API, and no
   longer mounts your repo or publishes Ollama's port.
 - `quality_target` is gone, and `latency_budget_ms` is now enforced (it was

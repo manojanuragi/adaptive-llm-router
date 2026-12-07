@@ -21,6 +21,7 @@ from alr.local_llm import LocalLLMResponse
 from alr.models import RouteTier, TaskEnvelope
 from alr.pipeline import Pipeline
 from alr.registry import ModelRegistry
+from tests.helpers import trust_local
 
 
 def _row(**overrides):
@@ -120,8 +121,8 @@ class TestComputeEvaluationMetrics(unittest.TestCase):
         self.assertIsNone(m.false_frontier_rate)
 
     def test_false_frontier_rate_with_registry(self):
-        registry = ModelRegistry()
-        # log_analysis has a high local prior (0.90) in the shipped models.yaml,
+        registry = trust_local(ModelRegistry())
+        # log_analysis has a high local prior (0.90) here,
         # well above the 0.70 confidence threshold, and this row wasn't a hard
         # constraint (risk=low, complexity below threshold) -> false-frontier candidate.
         rows = [
