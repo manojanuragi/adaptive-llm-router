@@ -102,6 +102,24 @@ class TestFrontierConnector(unittest.TestCase):
         self.assertEqual(self._call(frontier_llm.FrontierLLMError("529")), (1, "open"))
 
 
+class TestRealModelOutput(unittest.TestCase):
+    """Outputs seen from llama3.2:3b and the judge in the first live trial."""
+
+    def test_copied_placeholder_is_not_zero_confidence(self):
+        text = "Use str(x).\nCONFIDENCE: 0.NN"
+        self.assertIsNone(local_llm._extract_confidence(text))
+        self.assertEqual(local_llm.strip_confidence_line(text), "Use str(x).")
+
+    def test_real_confidence_still_parses(self):
+        for line, value in (("CONFIDENCE: 0.85", 0.85), ("**CONFIDENCE:** 0.9.", 0.9), ("CONFIDENCE: 1", 1.0)):
+            self.assertEqual(local_llm._extract_confidence(f"ok\n{line}"), value)
+
+    def test_cut_off_judgement_keeps_its_score(self):
+        from training.label_outcomes import parse_judgement
+
+        self.assertEqual(parse_judgement('{"score": 2, "acceptable": false, "reason": "generic')["judge_score"], 2)
+
+
 class TestContextFirewall(unittest.TestCase):
     def test_documents_reach_the_frontier_in_full(self):
         doc = "Alice pays Bob $500 on May 1.\nBob delivers 20 chairs.\n" * 300

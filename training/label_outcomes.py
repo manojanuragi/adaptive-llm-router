@@ -30,6 +30,7 @@ Requires Ollama running with the model in alr/config/models.yaml, and the
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -51,6 +52,8 @@ OUT_PATH = os.path.join(DATA_DIR, "outcomes.jsonl")
 
 # Score >= this (0-10) counts as "the local answer was good enough".
 ACCEPT_SCORE = 7
+# Judge answer quality, not speed: laptops can need minutes for a long answer.
+LOCAL_TIMEOUT_S = 300
 
 JUDGE_PROMPT = """You are grading whether an answer is good enough to give to the user as-is.
 
@@ -81,10 +84,16 @@ def load_jsonl(path: str) -> list:
 
 def parse_judgement(text: str) -> dict:
     m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError(f"judge returned no JSON: {text[:200]!r}")
-    data = json.loads(m.group(0))
-    score = int(data["score"])
+    try:
+        data = json.loads(m.group(0)) if m else {}
+        score = int(data["score"])
+    except (ValueError, KeyError):
+        # Cut-off or badly escaped JSON usually still has a readable score.
+        # Dropping those rows would bias the labels: long reasons are mostly bad answers.
+        found = re.search(r'"score"\s*:\s*(\d+)', text)
+        if not found:
+            raise ValueError(f"judge returned no score: {text[:200]!r}")
+        data, score = {"reason": text}, int(found.group(1))
     return {
         "judge_score": score,
         # Recompute from the score rather than trusting the judge's own flag.
@@ -98,7 +107,7 @@ def label_one(row: dict, registry: ModelRegistry, validator: Validator, local_sp
 
     start = time.time()
     try:
-        resp = call_local_llm(local_spec, row["task"])
+        resp = call_local_llm(local_spec, row["task"], timeout_s=LOCAL_TIMEOUT_S)
     except LocalLLMUnavailable as e:
         raise SystemExit(f"Local model unavailable — start Ollama first ({e})")
     out.update(
@@ -180,6 +189,9 @@ def main() -> None:
         raise SystemExit("No tasks found — run `python3 training/build_dataset.py` first.")
     done = {o["id"] for o in outcomes}
     todo = [t for t in tasks if t["id"] not in done and (not args.split or t["split"] == args.split)]
+    # Stable pseudo-random order, so a partial run is a mix of categories and
+    # difficulties instead of the first category in the file.
+    todo.sort(key=lambda t: hashlib.sha256(t["id"].encode()).hexdigest())
     if args.limit:
         todo = todo[: args.limit]
 
