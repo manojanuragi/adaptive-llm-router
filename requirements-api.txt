@@ -1,0 +1,10 @@
+# Runtime dependencies of the HTTP service. The Docker image installs the
+# pinned requirements-api.lock; regenerate it after editing this file:
+#   uv pip compile --universal --python-version 3.12 requirements-api.txt -o requirements-api.lock
+PyYAML>=6.0
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2.5
+# Only used when DATABASE_URL / REDIS_URL are set (more than one replica).
+psycopg[binary,pool]>=3.1
+redis>=5.0

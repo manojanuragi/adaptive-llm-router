@@ -26,6 +26,18 @@ class ModelSpec:
     privacy: str  # "high" (local-only) | "cloud"
     endpoint: Optional[str] = None  # required for local providers (e.g. Ollama)
     transport: Optional[str] = None  # frontier only: "cli" | "api"; None = use ALR_FRONTIER_TRANSPORT env (default "cli")
+    context_window: int = 8192  # local only: requested as Ollama's num_ctx
+    # Optional split rates; unset falls back to the blended cost_per_1k_tokens.
+    input_cost_per_1k: Optional[float] = None
+    output_cost_per_1k: Optional[float] = None
+
+    @property
+    def input_rate(self) -> float:
+        return self.cost_per_1k_tokens if self.input_cost_per_1k is None else self.input_cost_per_1k
+
+    @property
+    def output_rate(self) -> float:
+        return self.cost_per_1k_tokens if self.output_cost_per_1k is None else self.output_cost_per_1k
 
 
 class ModelRegistry:
@@ -35,6 +47,10 @@ class ModelRegistry:
 
         self._models: Dict[str, ModelSpec] = {}
         for name, cfg in raw.get("models", {}).items():
+            # Where the local server lives depends on the deployment, not the
+            # model list ("localhost" inside a container is the container).
+            is_local = cfg["provider"] == "local"
+            endpoint = (os.environ.get("OLLAMA_URL") if is_local else None) or cfg.get("endpoint")
             self._models[name] = ModelSpec(
                 name=name,
                 provider=cfg["provider"],
@@ -43,8 +59,11 @@ class ModelRegistry:
                 cost_per_1k_tokens=float(cfg.get("cost_per_1k_tokens", 0.0)),
                 latency_ms_p50=int(cfg.get("latency_ms_p50", 1000)),
                 privacy=cfg.get("privacy", "cloud"),
-                endpoint=cfg.get("endpoint"),
+                endpoint=endpoint,
                 transport=cfg.get("transport"),
+                context_window=int(cfg.get("context_window", 8192)),
+                input_cost_per_1k=cfg.get("input_cost_per_1k"),
+                output_cost_per_1k=cfg.get("output_cost_per_1k"),
             )
 
         self._capability_matrix: Dict[str, Dict[str, float]] = raw.get("capability_matrix", {})

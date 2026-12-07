@@ -12,24 +12,39 @@ metadata:
     app: alr
 data:
   models.yaml: |
+    # Model registry — the router queries this instead of hard-coding model names.
+    # Add/remove entries to change what the router can select without touching code.
+
     models:
       local-coder:
         provider: local
-        endpoint: http://ollama:11434
-        model_name: qwen2.5-coder:32b
+        endpoint: http://localhost:11434   # Ollama default
+        model_name: llama3.2:3b             # 8GB-RAM-friendly local test model (was qwen2.5-coder:32b)
         capabilities: [coding, summarization, extraction, log_analysis, classification]
-        cost_per_1k_tokens: 0.0
+        cost_per_1k_tokens: 0.0            # "free" but see effective-cost note in README
         latency_ms_p50: 800
-        privacy: high
+        context_window: 8192                # tokens requested from Ollama (num_ctx); bigger needs more RAM
+        privacy: high                       # never leaves the machine
 
       claude:
         provider: anthropic
         model_name: claude-sonnet-5
         capabilities: [coding, architecture, reasoning, debugging, security_review]
-        cost_per_1k_tokens: 0.006
+        cost_per_1k_tokens: 0.006           # placeholder — set to your real rate card
+        # input_cost_per_1k / output_cost_per_1k: set both for accurate cost
+        # tracking and ALR_DAILY_BUDGET_USD on the "api" transport.
         latency_ms_p50: 2500
         privacy: cloud
+        # transport: cli                    # optional: "cli" (default, needs `claude login`)
+                                             # or "api" (needs ANTHROPIC_API_KEY, works headlessly).
+                                             # Unset = use the ALR_FRONTIER_TRANSPORT env var.
 
+    # Rough capability matrix used by the rule-based router (section 15).
+    # Keys MUST match the category names TaskAnalyzer produces (see
+    # CATEGORY_KEYWORDS in analyzer.py) — that's how the router looks up
+    # "expected quality" for a given model+category pair.
+    # Values are 0..1 priors — replace with measured numbers once you have
+    # real outcome data (see tracing.py / TraceStore.summary_metrics()).
     capability_matrix:
       local-coder:
         architecture: 0.50
@@ -37,6 +52,7 @@ data:
         code_debugging: 0.65
         code_generation: 0.75
         planning: 0.60
+        code_explanation: 0.85
         log_analysis: 0.90
         summarization: 0.92
         classification: 0.90
@@ -50,6 +66,7 @@ data:
         code_debugging: 0.95
         code_generation: 0.96
         planning: 0.95
+        code_explanation: 0.96
         log_analysis: 0.96
         summarization: 0.97
         classification: 0.95
@@ -58,6 +75,19 @@ data:
         data_extraction: 0.98
         general_reasoning: 0.94
 
+    # Confidence threshold below which Tier 1 output gets escalated to Tier 2.
     escalation:
       confidence_threshold: 0.70
-      complexity_frontier_threshold: 0.80
+      complexity_frontier_threshold: 0.80   # complexity above this skips local entirely
+      # Per-category overrides of confidence_threshold — stricter where a wrong
+      # local answer is expensive, looser where local is near frontier parity.
+      category_thresholds:
+        code_generation: 0.75
+        code_debugging: 0.75
+        data_extraction: 0.65
+      # Self-consistency voting (section 22, "local model overconfidence"):
+      # when a local result's confidence lands within gray_zone of its
+      # threshold, draw this many total samples and score their agreement.
+      # 1 = off. Each extra sample is another local inference call.
+      self_consistency_samples: 1
+      self_consistency_gray_zone: 0.08

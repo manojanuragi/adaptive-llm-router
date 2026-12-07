@@ -19,25 +19,29 @@ Endpoints:
     GET  /ready      — readiness probe (dependencies reachable)
 
 Deployment-readiness features in this file:
-    - API key auth (alr/auth.py) — OFF if ALR_API_KEYS is unset, with a
-      loud startup warning. Set it in any real deployment.
-    - Per-key rate limiting (alr/rate_limit.py), in-memory — fine for one
-      replica; swap for Redis-backed limiting once you run more than one.
+    - API key auth (alr/auth.py). Refuses to start without ALR_API_KEYS
+      unless ALR_ALLOW_NO_AUTH=1 (local development only).
+    - Per-key rate limiting (alr/rate_limit.py), applied after auth so made-up
+      keys can't mint fresh buckets. Set REDIS_URL for more than one replica.
+    - Optional daily spend cap per caller (ALR_DAILY_BUDGET_USD).
+    - Workspace tools (git/grep/ls/tests) denied unless
+      ALR_API_WORKSPACE_TOOLS=1.
     - Request body size cap, to stop someone sending a 500MB task string.
     - Policy engine (alr/policy.py) is enforced inside Pipeline itself, so
       it can't be bypassed by hitting /execute directly.
     - Structured JSON logging with trace_id on every request.
-    - Startup/shutdown lifecycle logging (no persistent connections to
-      close for SQLite, but this is where you'd close a Postgres pool).
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -52,6 +56,7 @@ from .policy import PolicyEngine
 from .rate_limit import build_rate_limiter
 from .registry import ModelRegistry
 from .router import AdaptiveRouter
+from .tools import WORKSPACE_TOOLS
 
 configure_logging()
 log = get_logger("api")
@@ -59,6 +64,18 @@ log = get_logger("api")
 MAX_BODY_BYTES = int(os.environ.get("ALR_MAX_BODY_BYTES", 200_000))  # ~200KB
 RATE_LIMIT_CAPACITY = int(os.environ.get("ALR_RATE_LIMIT_CAPACITY", 60))
 RATE_LIMIT_REFILL_PER_S = float(os.environ.get("ALR_RATE_LIMIT_REFILL_PER_S", 1.0))
+# 0 = no cap. Checked before each request, so concurrent requests can overshoot
+# by what is already in flight; keep a hard limit on the Anthropic account too.
+DAILY_BUDGET_USD = float(os.environ.get("ALR_DAILY_BUDGET_USD") or 0)
+# LLM calls block a thread each; asyncio's default pool is only CPUs + 4.
+MAX_CONCURRENT_CALLS = int(os.environ.get("ALR_MAX_CONCURRENT_CALLS", 32))
+METRICS_FULL_MAX_ROWS = 10_000
+PLACEHOLDER_KEY_PREFIXES = ("change-me", "dev-key", "and-another", "your-key")
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes")
+
 
 _pipeline: Optional[Pipeline] = None
 _registry: Optional[ModelRegistry] = None
@@ -75,11 +92,18 @@ async def lifespan(app: FastAPI):
     global _pipeline, _registry, _analyzer, _router
     log.info("starting up")
 
-    if not load_api_keys_from_env():
-        log.warning(
-            "ALR_API_KEYS is not set — auth is DISABLED. "
-            "Set it before exposing this service beyond localhost."
-        )
+    api_keys = load_api_keys_from_env()
+    if not api_keys:
+        if not _flag("ALR_ALLOW_NO_AUTH"):
+            raise RuntimeError(
+                "ALR_API_KEYS is not set. Set it (e.g. `openssl rand -hex 32`), or set "
+                "ALR_ALLOW_NO_AUTH=1 to run without auth on your own machine."
+            )
+        log.warning("ALR_ALLOW_NO_AUTH=1: auth is DISABLED. Never expose this beyond localhost.")
+    if any(key.startswith(PLACEHOLDER_KEY_PREFIXES) for key in api_keys):
+        raise RuntimeError("ALR_API_KEYS still contains a placeholder key. Generate one: `openssl rand -hex 32`.")
+
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=MAX_CONCURRENT_CALLS))
 
     if type(_rate_limiter).__name__ != "RedisRateLimiter":
         log.warning(
@@ -105,31 +129,56 @@ async def lifespan(app: FastAPI):
 
     _analyzer = TaskAnalyzer()
     _router = AdaptiveRouter(_registry)
-    _pipeline = Pipeline(policy_engine=PolicyEngine())
+    denied_tools = () if _flag("ALR_API_WORKSPACE_TOOLS") else WORKSPACE_TOOLS
+    _pipeline = Pipeline(policy_engine=PolicyEngine(denied_tools=denied_tools))
 
     yield
 
     log.info("shutting down")
-    # SQLite needs no explicit close; if you swap to a pooled Postgres
-    # client, close the pool here.
+    _pipeline.trace_store.close()
 
 
-app = FastAPI(title="Adaptive LLM Router", version="0.2.0", lifespan=lifespan)
-require_api_key = build_fastapi_dependency()
+app = FastAPI(title="Adaptive LLM Router", version="0.3.0", lifespan=lifespan)
+authenticate = build_fastapi_dependency()
+
+
+def require_api_key(
+    request: Request, x_api_key: Optional[str] = Header(default=None), caller_id: str = Depends(authenticate)
+) -> str:
+    """Authenticate, then rate limit. Sync on purpose: FastAPI runs it in a
+    worker thread, so the Redis round trip can't stall the event loop. Keys
+    are hashed so raw credentials never reach Redis."""
+    if load_api_keys_from_env():
+        bucket = hashlib.sha256((x_api_key or "").encode("utf-8", "surrogateescape")).hexdigest()
+    else:
+        bucket = request.client.host if request.client else "unknown"
+    if not _rate_limiter.allow(bucket):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    return caller_id
+
+
+def check_budget(caller_id: str = Depends(require_api_key)) -> str:
+    if DAILY_BUDGET_USD > 0:
+        midnight_utc = time.time() // 86_400 * 86_400
+        try:
+            spent = _pipeline.trace_store.spend_since(caller_id, midnight_utc)
+        except Exception as e:  # noqa: BLE001 - a cap that can't be checked is not a cap
+            log.error(f"budget check failed: {e}")
+            raise HTTPException(status_code=503, detail="Usage tracking unavailable, try again shortly") from e
+        if spent >= DAILY_BUDGET_USD:
+            raise HTTPException(status_code=429, detail="Daily budget reached, resets at 00:00 UTC")
+    return caller_id
 
 
 @app.middleware("http")
 async def request_guardrails(request: Request, call_next):
-    """Body size cap + rate limit + request logging, applied once at the
-    edge rather than duplicated in every route.
-    """
+    """Body size cap + request logging, applied once at the edge."""
     content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > MAX_BODY_BYTES:
+    if "transfer-encoding" in request.headers:
+        # A chunked body has no declared size, so the cap couldn't apply.
+        return JSONResponse(status_code=411, content={"detail": "Content-Length required"})
+    if content_length and (not content_length.isdigit() or int(content_length) > MAX_BODY_BYTES):
         return JSONResponse(status_code=413, content={"detail": "Request body too large"})
-
-    client_key = request.headers.get("x-api-key") or (request.client.host if request.client else "unknown")
-    if request.url.path not in ("/health", "/ready") and not _rate_limiter.allow(client_key):
-        return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
 
     start = time.time()
     response = await call_next(request)
@@ -144,15 +193,14 @@ class TaskRequest(BaseModel):
     risk: Risk = Risk.LOW
     context_tokens: int = Field(default=0, ge=0, le=10_000_000)
     privacy: Privacy = Privacy.PUBLIC
-    latency_budget_ms: int = Field(default=30_000, ge=100, le=600_000)
-    quality_target: float = Field(default=0.90, ge=0.0, le=1.0)
+    latency_budget_ms: Optional[int] = Field(default=None, ge=100, le=600_000)
     payload: Dict[str, Any] = Field(default_factory=dict)
 
 
 def _to_envelope(req: TaskRequest, caller_id: str = "anonymous") -> TaskEnvelope:
     return TaskEnvelope(
         task=req.task, task_type=req.task_type, risk=req.risk, context_tokens=req.context_tokens,
-        privacy=req.privacy, latency_budget_ms=req.latency_budget_ms, quality_target=req.quality_target,
+        privacy=req.privacy, latency_budget_ms=req.latency_budget_ms,
         payload=req.payload, caller_id=caller_id,
     )
 
@@ -173,7 +221,7 @@ def route(req: TaskRequest, caller_id: str = Depends(require_api_key)) -> Dict[s
 
 
 @app.post("/execute")
-async def execute(req: TaskRequest, caller_id: str = Depends(require_api_key)) -> Dict[str, Any]:
+async def execute(req: TaskRequest, caller_id: str = Depends(check_budget)) -> Dict[str, Any]:
     """Full pipeline: policy check + route + execute + validate + escalate + trace.
     Runs async so a slow local/frontier call doesn't block other requests.
     Each request is attributed to the caller's identity (from ALR_API_KEYS'
@@ -195,7 +243,7 @@ async def execute(req: TaskRequest, caller_id: str = Depends(require_api_key)) -
         "baseline_cost": result.baseline_cost, "cost_saved": result.cost_saved,
         "cost_saved_pct": result.cost_saved_pct, "tokens_saved": result.tokens_saved,
         "tokens_saved_pct": result.tokens_saved_pct, "caller_id": caller_id,
-        "validation_reasons": result.validation_reasons,
+        "validation_reasons": result.validation_reasons, "truncated": result.truncated,
     }
 
 
@@ -211,9 +259,10 @@ def metrics_full(_key: str = Depends(require_api_key)) -> Dict[str, Any]:
     economics, performance (P50/P95 latency), routing correctness
     (false-local / false-frontier rate proxies), context compression
     ratio, and quality-per-dollar/-second. See alr/evaluation.py for the
-    definitions and caveats on each proxy metric.
+    definitions and caveats on each proxy metric. Covers the newest
+    METRICS_FULL_MAX_ROWS traces.
     """
-    rows = _pipeline.trace_store.all_rows()
+    rows = _pipeline.trace_store.all_rows(limit=METRICS_FULL_MAX_ROWS)
     return compute_evaluation_metrics(rows, registry=_pipeline.registry).to_dict()
 
 
@@ -234,7 +283,8 @@ def ready() -> JSONResponse:
     """Readiness — actually checks the trace store is reachable, so an
     orchestrator can stop routing traffic here if the DB is down."""
     try:
-        _pipeline.trace_store.summary_metrics()
+        _pipeline.trace_store.ping()
         return JSONResponse(status_code=200, content={"status": "ready"})
     except Exception as e:  # noqa: BLE001
-        return JSONResponse(status_code=503, content={"status": "not ready", "detail": str(e)})
+        log.error(f"not ready: {e}")  # unauthenticated endpoint: keep details in the log
+        return JSONResponse(status_code=503, content={"status": "not ready"})

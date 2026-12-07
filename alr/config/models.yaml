@@ -9,6 +9,7 @@ models:
     capabilities: [coding, summarization, extraction, log_analysis, classification]
     cost_per_1k_tokens: 0.0            # "free" but see effective-cost note in README
     latency_ms_p50: 800
+    context_window: 8192                # tokens requested from Ollama (num_ctx); bigger needs more RAM
     privacy: high                       # never leaves the machine
 
   claude:
@@ -16,6 +17,8 @@ models:
     model_name: claude-sonnet-5
     capabilities: [coding, architecture, reasoning, debugging, security_review]
     cost_per_1k_tokens: 0.006           # placeholder — set to your real rate card
+    # input_cost_per_1k / output_cost_per_1k: set both for accurate cost
+    # tracking and ALR_DAILY_BUDGET_USD on the "api" transport.
     latency_ms_p50: 2500
     privacy: cloud
     # transport: cli                    # optional: "cli" (default, needs `claude login`)

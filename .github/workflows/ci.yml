@@ -59,9 +59,25 @@ jobs:
       - name: Syntax-check every module (including api.py's FastAPI import)
         run: python -m py_compile alr/*.py demo.py pipeline_demo.py alr_cli.py alr_mcp_server.py tests/*.py
 
-  docker-build:
+  docker-smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build image
-        run: docker build -t adaptive-llm-router:ci .
+      # Start the real stack (minus Ollama, a multi-GB image) and use it. A
+      # build-only check missed that the container refused to boot.
+      - name: Start the stack and send a request
+        env:
+          ALR_API_KEYS: ci-smoke-key:ci
+          ANTHROPIC_API_KEY: not-a-real-key
+        run: |
+          docker compose up -d --wait --no-deps postgres redis
+          docker compose up -d --wait --build --no-deps alr nginx
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 localhost:8000/ready
+          curl -fsS localhost:8000/execute -H 'x-api-key: ci-smoke-key' -H 'content-type: application/json' \
+            -d '{"task": "parse this json", "payload": {"raw": "{\"a\": 1}"}}' | tee /dev/stderr | grep -q '"success":true'
+      - name: Logs
+        if: failure()
+        run: docker compose logs
+        env:
+          ALR_API_KEYS: ci-smoke-key:ci
+          ANTHROPIC_API_KEY: not-a-real-key

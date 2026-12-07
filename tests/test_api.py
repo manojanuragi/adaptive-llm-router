@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 _ENV_KEYS_TO_ISOLATE = (
     "ALR_API_KEYS", "ALR_FRONTIER_TRANSPORT", "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_OAUTH_TOKEN", "DATABASE_URL", "REDIS_URL",
+    "ALR_ALLOW_NO_AUTH", "ALR_API_WORKSPACE_TOOLS", "ALR_DAILY_BUDGET_USD", "ALR_RATE_LIMIT_CAPACITY",
 )
 
 
@@ -65,6 +66,7 @@ class _ApiTestCaseBase(unittest.TestCase):
         "ALR_API_KEYS": "key1:alice,key2:bob",
         "ALR_FRONTIER_TRANSPORT": "api",
         "ANTHROPIC_API_KEY": "test-dummy-key-not-real",
+        "ALR_API_WORKSPACE_TOOLS": "1",
     }
 
     def setUp(self):
@@ -125,8 +127,8 @@ class TestAuth(_ApiTestCaseBase):
 
 
 class TestAuthOff(unittest.TestCase):
-    """When ALR_API_KEYS is unset, auth is off entirely — documented
-    behavior for local dev. Verify that's really what happens, not
+    """With ALR_ALLOW_NO_AUTH=1 and no keys, auth is off entirely —
+    documented behavior for local dev. Verify that's really what happens, not
     silently rejecting every caller.
     """
 
@@ -137,6 +139,8 @@ class TestAuthOff(unittest.TestCase):
         self._env_ctx = _isolated_env({
             "ALR_FRONTIER_TRANSPORT": "api",
             "ANTHROPIC_API_KEY": "test-dummy-key-not-real",
+            "ALR_ALLOW_NO_AUTH": "1",
+            "ALR_API_WORKSPACE_TOOLS": "1",
         })
         self._env_ctx.__enter__()
 

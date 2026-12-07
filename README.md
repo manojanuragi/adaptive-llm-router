@@ -29,11 +29,12 @@ autoscaling support.
 | Evaluation framework (sections 16, 17, 18) | ✅ real, tested — `alr/evaluation.py`: full metric set, pass@k, baseline comparison harness (see Evaluation Metrics section) |
 | FastAPI HTTP layer (auth, rate limit, size limits, lifespan, health/ready) | ✅ real, tested against live HTTP traffic |
 | Dockerfile + docker-compose + Kubernetes manifests + CI | ✅ **image built and run**; multi-replica scaling verified with real containers (see Autoscaling section); k8s manifests are standard-pattern and YAML-validated, not yet applied to a live cluster in this environment |
-| Learned classifier / contextual bandit / RL (Strategies B–E) | ❌ not built — Phase 3+ per the doc's own roadmap |
+| Learned classifier (Strategy B) | ✅ small, trained on synthetic labels (`alr/classifier.py`) — see "How reliable is the routing?" |
+| Contextual bandit / RL (Strategies C–E) | ❌ not built |
 | Model competition, router memory, dynamic model marketplace | ❌ not built — "Advanced Features" in the doc, intentionally deferred |
 | Approval-workflow UI (Slack/queue/human-in-the-loop) | ❌ not built — `PolicyEngine.approval_callback` is a hook for you to wire up |
 
-150 tests pass. All but 9 use only the Python standard library + PyYAML
+177 tests pass. All but 9 use only the Python standard library + PyYAML
 (no network, no API keys, no local model server, no Docker required) —
 that count includes `test_frontier_transport.py` (CLI/API dispatch, with
 `urllib` mocked), `test_savings.py` (token/cost savings tracking) and
@@ -42,6 +43,29 @@ more exercise the Redis/Postgres-backed autoscaling path against real
 containers and auto-skip if those aren't reachable (see "Testing the
 autoscaling path" below). Run them yourself:
 `python3 -m unittest discover -s tests -v`.
+
+## How reliable is the routing?
+
+Measured on the 78 held-out tasks in `training/data/tasks.jsonl` (none were
+used to train the model or pick its cutoffs):
+
+| | Keyword rules only (before) | Rules + classifier (now) |
+|---|---|---|
+| Correct category | 35%* | 55% |
+| Hard tasks sent straight to the frontier model | 14%* | 92% (24 of 26) |
+| Easy/medium tasks sent to the frontier model | 4%* | 42% (22 of 52) |
+
+\* over all 312 tasks; the rules were never trained on any of them.
+
+The router now errs toward quality: few hard tasks reach the small local
+model, at the cost of paying for some that it could have handled. Limits:
+
+- The tasks are synthetic and "hard" is the author's label, not a measured
+  outcome. Run `training/label_outcomes.py` (one Claude call per task), then
+  `training/train_router.py`, to train on judged local-model answers.
+- Very short prompts give the classifier little to go on.
+- To trade cost against quality, change `TARGET_HARD_RECALL` in
+  `training/train_router.py` and retrain.
 
 ## Stage 2: classification & validation upgrades
 
@@ -110,7 +134,7 @@ python3 pipeline_demo.py
 
 # 4. HTTP API
 pip install -r requirements.txt
-uvicorn alr.api:app --reload
+ALR_ALLOW_NO_AUTH=1 uvicorn alr.api:app --reload
 curl -X POST localhost:8000/route -H 'Content-Type: application/json' \
   -d '{"task": "git status"}'
 curl -X POST localhost:8000/execute -H 'Content-Type: application/json' \
@@ -517,13 +541,8 @@ recurring usage.
   each extra sample is another local inference call, and its agreement
   score is lexical (word-set Jaccard), so heavily paraphrased but
   equivalent answers can read as disagreement.
-- **The task classifier is still rule-based** (section 9, Strategy A),
-  now with weighted word-boundary rules and a classification confidence.
-  It will still misclassify tasks outside its vocabulary — the difference
-  is that those now show up as `classification_confidence < 0.6` with a
-  cautious complexity bump instead of a silent guess. Phase 3 in the doc's
-  roadmap replaces this with a learned classifier trained on the traces
-  `tracing.py` collects.
+- **The task classifier is small and trained on synthetic data.** See "How
+  reliable is the routing?" above.
 - **The capability matrix numbers are made up.** They're structurally
   correct (local model weaker on architecture/debugging, roughly at parity
   on extraction/summarization) but not measured. Replace with real
@@ -532,10 +551,10 @@ recurring usage.
 - **Cost tracking only covers frontier API cost**, not local inference's
   real effective cost (GPU/electricity/maintenance) that section 19 flags —
   add that yourself once you know your actual local infra costs.
-- **The context firewall is intentionally naive** (regex error-line
-  extraction + truncation), not the local-LLM-powered summarization the doc
-  envisions in section 12. It's structured so you can swap in a real
-  summarization call later without changing the `Evidence` interface.
+- **The context firewall only shortens long logs** (200+ log-shaped lines),
+  keeping the head, the tail, and error lines with their surroundings.
+  Documents and code are sent in full. Questions about routine log lines may
+  need `payload["context_mode"] = "full"`.
 - **No policy-approval UI.** `PolicyEngine.approval_callback` is a hook,
   not a workflow — wiring it to Slack/a queue/a human clicking a button is
   on you. Out of the box, anything requiring approval is denied.
@@ -584,7 +603,7 @@ recurring usage.
 At the time of this section, 87 tests (48 from the original core/pipeline/deployment-readiness
 suites + 19 in `tests/test_evaluation.py` + 9 in
 `tests/test_scaling_infra.py` + 6 in `tests/test_frontier_transport.py`
-+ 5 in `tests/test_savings.py`); the suite is now 150, all passing on stdlib + PyYAML — run
++ 5 in `tests/test_savings.py`); the suite has grown since, all passing on stdlib + PyYAML — run
 them yourself: `python3 -m unittest discover -s tests -v`.
 
 ## What changed to make it autoscalable and add the full evaluation framework
@@ -616,6 +635,10 @@ section for exactly what was tested and how to reproduce it.
 
 ## Deploying it
 
+> **Compose always uses the Anthropic API** (`ALR_FRONTIER_TRANSPORT=api`),
+> and an API key is the right choice for anything serving other people. The
+> note below covers the alternative.
+>
 > **Note:** the steps below build a container image, and this Dockerfile
 > doesn't install the `claude` CLI — so the simplest path here is
 > `ALR_FRONTIER_TRANSPORT=api` with `ANTHROPIC_API_KEY` in `.env` (see
@@ -632,26 +655,33 @@ section for exactly what was tested and how to reproduce it.
 ```bash
 # 1. Configure
 cp .env.example .env
-# edit .env: set ALR_API_KEYS (required), and for this container image
-# also set ALR_FRONTIER_TRANSPORT=api + ANTHROPIC_API_KEY (optional —
-# see the note above for the subscription-billed alternative)
+# edit .env: set ALR_API_KEYS (openssl rand -hex 32) and ANTHROPIC_API_KEY
 
-# 2. Build + run
-docker compose up --build
+# 2. Build + run, then download the local model once
+docker compose up -d --build
+docker compose exec ollama ollama pull llama3.2:3b
 
-# 3. Verify
+# 3. Verify (the port is bound to localhost; for public HTTPS see
+#    docker-compose.tls.yml)
 curl localhost:8000/health
 curl localhost:8000/ready
 curl -X POST localhost:8000/execute \
-  -H "x-api-key: $ALR_API_KEYS" -H "Content-Type: application/json" \
-  -d '{"task": "git status"}'
+  -H "x-api-key: YOUR_KEY" -H "Content-Type: application/json" \
+  -d '{"task": "Summarize in one line: the deploy failed twice, then passed"}'
 ```
 
 ### Environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `ALR_API_KEYS` | unset (auth OFF) | Comma-separated valid API keys. **Set this in any real deployment** — startup logs a warning if unset. |
+| `ALR_API_KEYS` | required | Comma-separated API keys, each optionally `key:name`. The API refuses to start without it, or with a placeholder key. |
+| `ALR_ALLOW_NO_AUTH` | unset | `1` runs without auth. Local development only. |
+| `ALR_DAILY_BUDGET_USD` | `0` (off); `5` in compose/k8s | Frontier spend cap per caller per UTC day. Requests already in flight can overshoot it, and on the `api` transport it relies on the rates in `models.yaml`, so also set a limit on your Anthropic account. |
+| `ALR_API_WORKSPACE_TOOLS` | unset (denied) | `1` lets API callers use the git/grep/ls/test tools on `ALR_WORKSPACE_ROOT`. Every key can then read that directory's Python files. |
+| `ALR_REQUEST_TIMEOUT_S` | `180` | Total time per request across all tiers and retries. Keep the proxy timeout above it. |
+| `ALR_FRONTIER_MAX_TOKENS` | `8192` | Output cap per frontier call (`api` transport). Responses report `truncated`. |
+| `ALR_MAX_CONCURRENT_CALLS` | `32` | Worker threads for model calls, per replica. |
+| `OLLAMA_URL` | `endpoint` in `models.yaml` | Where the local model server is. |
 | `ALR_FRONTIER_TRANSPORT` | `cli` | `cli` (shells out to `claude`, billed against your subscription) or `api` (raw Anthropic Messages API, optional, billed as API usage) — see "Two ways to run Tier 2". Overridable per model via `transport:` in `models.yaml`. |
 | `CLAUDE_CODE_OAUTH_TOKEN` | unset | Optional — headless auth for the default `cli` transport (from `claude setup-token`), billed against your Claude Pro/Max subscription. Not needed if you have an interactive `claude login` session instead. |
 | `ANTHROPIC_API_KEY` | unset | Optional — only used when `ALR_FRONTIER_TRANSPORT=api`. Not required for the default `cli` transport, interactive or headless. |

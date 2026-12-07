@@ -23,12 +23,12 @@ path can bypass it, closing the "policy engine missing" gap.
 from __future__ import annotations
 
 import asyncio
-import json
+import os
 import time
 from typing import Optional
 
 from .analyzer import TaskAnalyzer
-from .context import ContextManager
+from .context import ContextManager, keep_ends
 from .frontier_llm import (
     FrontierLLMError,
     call_frontier_llm,
@@ -40,15 +40,18 @@ from .logging_config import get_logger
 from .models import ExecutionResult, Privacy, RouteDecision, RouteTier, TaskEnvelope
 from .policy import PolicyDecision, PolicyEngine
 from .registry import ModelRegistry
-from .router import AdaptiveRouter
+from .router import AdaptiveRouter, local_prompt_chars
 from .tools import run_tool
 from .tracing import build_trace_store
 from .validator import Validator
 
 log = get_logger("pipeline")
 
-# Upper bound on raw context forwarded to the local model (word proxy).
-LOCAL_CONTEXT_MAX_WORDS = 6000
+# Total time one run_async() may take, all attempts and tiers included. Keep
+# the proxy's read timeout above it (nginx.conf), or clients get a 504 for an
+# answer you still pay for.
+REQUEST_TIMEOUT_S = float(os.environ.get("ALR_REQUEST_TIMEOUT_S", 180))
+LOCAL_BUDGET_SHARE = 1 / 3
 
 
 class PolicyDeniedError(Exception):
@@ -90,27 +93,48 @@ class Pipeline:
 
         return features, decision
 
+    def _record(self, envelope, decision, result, features=None) -> None:
+        """Best effort: a trace-store outage must not throw away an answer
+        that has already been produced (and possibly paid for)."""
+        try:
+            self.trace_store.record(
+                decision=decision, result=result,
+                task_type=features.category if features else None,
+                risk=envelope.risk.value,
+                complexity=features.complexity if features else None,
+                caller_id=envelope.caller_id,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.error(f"trace write failed, result still returned: {e}", extra={"trace_id": envelope.trace_id})
+
     def _build_frontier_prompt(self, envelope: TaskEnvelope):
-        """Context Firewall (sections 12, 23, 32-C): if the caller attached
-        raw evidence under payload['context_text'] (logs, file contents,
-        git output, ...), compress it through the Context Manager before it
-        reaches the frontier model instead of forwarding it raw. Returns
-        (prompt_text, context_tokens_before, context_tokens_after) — the
-        token counts feed the "context compression ratio" metric in
-        alr/evaluation.py. Word-count is used as the token proxy (no
-        tokenizer dependency), consistent with the other heuristics in
-        this MVP.
-        """
+        """Attach payload['context_text'] via the Context Firewall, which only
+        shortens long logs (see alr/context.py). Returns (prompt, words_before,
+        words_after); word counts are the token proxy used in metrics."""
         raw_context = envelope.payload.get("context_text")
         if not raw_context:
             return envelope.task, None, None
+        raw_context = str(raw_context)
+        context = self.context_manager.for_frontier(raw_context, mode=envelope.payload.get("context_mode", "auto"))
+        prompt = f"{envelope.task}\n\nContext:\n{context}"
+        return prompt, len(raw_context.split()), len(context.split())
 
-        evidence = self.context_manager.compress(raw_context, reference_id=envelope.trace_id)
-        summary_json = json.dumps(evidence.summary)
-        prompt = f"{envelope.task}\n\nCompressed evidence:\n{summary_json}"
-        tokens_before = len(raw_context.split())
-        tokens_after = len(summary_json.split())
-        return prompt, tokens_before, tokens_after
+    @staticmethod
+    def _frontier_result(envelope, decision, spec, resp, ctx_before, ctx_after) -> ExecutionResult:
+        cost = resp.cost_usd
+        if cost is None:
+            cost = estimate_cost(spec, resp.input_tokens, resp.output_tokens)
+        # A refusal, or a limit hit before any text, comes back empty: that is
+        # a failure, though still a billed one.
+        has_text = bool(resp.text.strip())
+        return ExecutionResult(
+            trace_id=envelope.trace_id, route=decision.route, model=decision.model,
+            output=resp.text if has_text else "frontier model returned no text",
+            confidence=decision.confidence if has_text else 0.0, success=has_text, cost=cost,
+            input_tokens=resp.input_tokens, output_tokens=resp.output_tokens,
+            context_tokens_before=ctx_before, context_tokens_after=ctx_after,
+            truncated=resp.truncated,
+        )
 
     def _compute_savings(self, result: ExecutionResult) -> None:
         """Populates result.baseline_cost / cost_saved / cost_saved_pct /
@@ -131,11 +155,11 @@ class Pipeline:
           when present, and zero otherwise.
         """
         cloud_models = self.registry.cloud_capable_models()
-        frontier_rate = cloud_models[0].cost_per_1k_tokens if cloud_models else 0.0
+        input_rate = cloud_models[0].input_rate if cloud_models else 0.0
 
         if result.route in (RouteTier.LOCAL, RouteTier.TOOL) and not result.escalated:
             total_tokens = result.input_tokens + result.output_tokens
-            baseline = round(total_tokens / 1000.0 * frontier_rate, 6)
+            baseline = estimate_cost(cloud_models[0], result.input_tokens, result.output_tokens) if cloud_models else 0.0
             result.baseline_cost = baseline
             result.cost_saved = round(baseline - result.cost, 6)
             result.cost_saved_pct = round((result.cost_saved / baseline) * 100, 2) if baseline > 0 else 0.0
@@ -149,15 +173,14 @@ class Pipeline:
             and result.context_tokens_before > 0
         ):
             tokens_saved = max(0, result.context_tokens_before - result.context_tokens_after)
-            uncompressed_equiv_tokens = result.input_tokens + tokens_saved
-            baseline = (
-                round(uncompressed_equiv_tokens / 1000.0 * frontier_rate, 6) if frontier_rate else result.cost
+            # Anchor on the real bill plus the input we avoided sending.
+            result.cost_saved = round(tokens_saved / 1000.0 * input_rate, 6)
+            result.baseline_cost = round(result.cost + result.cost_saved, 6)
+            result.cost_saved_pct = (
+                round(result.cost_saved / result.baseline_cost * 100, 2) if result.baseline_cost else 0.0
             )
-            result.baseline_cost = baseline
-            result.cost_saved = round(baseline - result.cost, 6)
-            result.cost_saved_pct = round(tokens_saved / result.context_tokens_before * 100, 2)
             result.tokens_saved = tokens_saved
-            result.tokens_saved_pct = result.cost_saved_pct
+            result.tokens_saved_pct = round(tokens_saved / result.context_tokens_before * 100, 2)
         else:
             result.baseline_cost = result.cost
 
@@ -232,18 +255,17 @@ class Pipeline:
             escalated.escalation_reason = local.escalation_reason
         return escalated
 
-    def _build_local_prompt(self, envelope: TaskEnvelope) -> str:
-        """Tier 1 is free and local, so it gets the caller's raw evidence
-        directly (bounded so a huge paste can't blow the model's context);
-        only the frontier path goes through the Context Firewall."""
+    def _build_local_prompt(self, envelope: TaskEnvelope, spec) -> str:
+        """Tier 1 gets the raw evidence. Oversized input normally routes to
+        the frontier; when it can't (privacy=restricted), keep both ends and
+        mark the gap rather than let Ollama drop part of it silently."""
         raw_context = envelope.payload.get("context_text")
-        if not raw_context:
-            return envelope.task
-        words = raw_context.split()
-        if len(words) > LOCAL_CONTEXT_MAX_WORDS:
-            half = LOCAL_CONTEXT_MAX_WORDS // 2
-            raw_context = " ".join(words[:half]) + "\n...[truncated]...\n" + " ".join(words[-half:])
-        return f"{envelope.task}\n\nContext:\n{raw_context}"
+        prompt = envelope.task
+        limit = local_prompt_chars(spec)
+        if raw_context:
+            context = keep_ends(str(raw_context), max(0, limit - len(envelope.task) - 100))
+            prompt = f"{envelope.task}\n\nContext:\n{context}"
+        return keep_ends(prompt, limit)
 
     # ---------------------------------------------------------------
     # Synchronous path
@@ -260,7 +282,7 @@ class Pipeline:
             decision = self.router.route(envelope, self.analyzer.analyze(envelope))
             result = self._denied_result(envelope, decision, e)
             result.latency_ms = int((time.time() - start) * 1000)
-            self.trace_store.record(decision=decision, result=result, task_type=None, risk=envelope.risk.value, complexity=None, caller_id=envelope.caller_id)
+            self._record(envelope, decision, result)
             return result
 
         result = self._execute(envelope, decision)
@@ -279,11 +301,7 @@ class Pipeline:
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
-        self.trace_store.record(
-            decision=decision, result=result, task_type=features.category,
-            risk=envelope.risk.value, complexity=features.complexity,
-            caller_id=envelope.caller_id,
-        )
+        self._record(envelope, decision, result, features)
         return result
 
     def _execute(self, envelope: TaskEnvelope, decision: RouteDecision) -> ExecutionResult:
@@ -303,7 +321,7 @@ class Pipeline:
         if decision.route == RouteTier.LOCAL:
             spec = self.registry.get(decision.model)
             try:
-                resp = call_local_llm(spec, self._build_local_prompt(envelope))
+                resp = call_local_llm(spec, self._build_local_prompt(envelope, spec))
                 result = ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=resp.text, confidence=decision.confidence, success=True,
@@ -324,13 +342,7 @@ class Pipeline:
             prompt, ctx_before, ctx_after = self._build_frontier_prompt(envelope)
             try:
                 resp = call_frontier_llm(spec, prompt)
-                cost = resp.cost_usd if resp.cost_usd is not None else estimate_cost(spec, resp.input_tokens, resp.output_tokens)
-                return ExecutionResult(
-                    trace_id=envelope.trace_id, route=decision.route, model=decision.model,
-                    output=resp.text, confidence=decision.confidence, success=True, cost=cost,
-                    input_tokens=resp.input_tokens, output_tokens=resp.output_tokens,
-                    context_tokens_before=ctx_before, context_tokens_after=ctx_after,
-                )
+                return self._frontier_result(envelope, decision, spec, resp, ctx_before, ctx_after)
             except FrontierLLMError as e:
                 return ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
@@ -345,6 +357,14 @@ class Pipeline:
     # ---------------------------------------------------------------
     async def run_async(self, envelope: TaskEnvelope) -> ExecutionResult:
         start = time.time()
+        budget_s = REQUEST_TIMEOUT_S
+        if envelope.latency_budget_ms is not None:
+            budget_s = min(budget_s, envelope.latency_budget_ms / 1000.0)
+        deadline = time.monotonic() + budget_s
+        # Leave most of the budget for the frontier model if local is slow.
+        local_deadline = time.monotonic() + budget_s * LOCAL_BUDGET_SHARE
+        if envelope.privacy == Privacy.RESTRICTED or not self.registry.cloud_capable_models():
+            local_deadline = deadline
 
         try:
             features, decision = self._plan(envelope)
@@ -352,10 +372,10 @@ class Pipeline:
             decision = self.router.route(envelope, self.analyzer.analyze(envelope))
             result = self._denied_result(envelope, decision, e)
             result.latency_ms = int((time.time() - start) * 1000)
-            self.trace_store.record(decision=decision, result=result, task_type=None, risk=envelope.risk.value, complexity=None, caller_id=envelope.caller_id)
+            await asyncio.to_thread(self._record, envelope, decision, result)
             return result
 
-        result = await self._execute_async(envelope, decision)
+        result = await self._execute_async(envelope, decision, local_deadline if decision.route == RouteTier.LOCAL else deadline)
 
         if decision.route == RouteTier.LOCAL:
             validation = None
@@ -364,26 +384,24 @@ class Pipeline:
                 extra = self._extra_samples_needed(validation)
                 if extra:
                     samples = await asyncio.gather(
-                        *(self._execute_async(envelope, decision) for _ in range(extra))
+                        *(self._execute_async(envelope, decision, local_deadline if decision.route == RouteTier.LOCAL else deadline) for _ in range(extra))
                     )
                     validation = self._validate_local(envelope, decision, features, result, list(samples))
             target = self._escalation_decision(envelope, decision, features, result, validation)
             if target is not None:
-                result = self._mark_escalated(await self._execute_async(envelope, target), result, validation)
+                result = self._mark_escalated(await self._execute_async(envelope, target, deadline), result, validation)
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
-        self.trace_store.record(
-            decision=decision, result=result, task_type=features.category,
-            risk=envelope.risk.value, complexity=features.complexity,
-            caller_id=envelope.caller_id,
-        )
+        await asyncio.to_thread(self._record, envelope, decision, result, features)
         return result
 
-    async def _execute_async(self, envelope: TaskEnvelope, decision: RouteDecision) -> ExecutionResult:
+    async def _execute_async(
+        self, envelope: TaskEnvelope, decision: RouteDecision, deadline: Optional[float] = None
+    ) -> ExecutionResult:
         if decision.route == RouteTier.TOOL:
             try:
-                output = run_tool(decision.model, envelope.payload)
+                output = await asyncio.to_thread(run_tool, decision.model, envelope.payload)
                 return ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=output, confidence=1.0, success=True,
@@ -397,7 +415,7 @@ class Pipeline:
         if decision.route == RouteTier.LOCAL:
             spec = self.registry.get(decision.model)
             try:
-                resp = await call_local_llm_async(spec, self._build_local_prompt(envelope))
+                resp = await call_local_llm_async(spec, self._build_local_prompt(envelope, spec), deadline=deadline)
                 result = ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=resp.text, confidence=decision.confidence, success=True,
@@ -417,14 +435,8 @@ class Pipeline:
             spec = self.registry.get(decision.model)
             prompt, ctx_before, ctx_after = self._build_frontier_prompt(envelope)
             try:
-                resp = await call_frontier_llm_async(spec, prompt)
-                cost = resp.cost_usd if resp.cost_usd is not None else estimate_cost(spec, resp.input_tokens, resp.output_tokens)
-                return ExecutionResult(
-                    trace_id=envelope.trace_id, route=decision.route, model=decision.model,
-                    output=resp.text, confidence=decision.confidence, success=True, cost=cost,
-                    input_tokens=resp.input_tokens, output_tokens=resp.output_tokens,
-                    context_tokens_before=ctx_before, context_tokens_after=ctx_after,
-                )
+                resp = await call_frontier_llm_async(spec, prompt, deadline=deadline)
+                return self._frontier_result(envelope, decision, spec, resp, ctx_before, ctx_after)
             except FrontierLLMError as e:
                 return ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,

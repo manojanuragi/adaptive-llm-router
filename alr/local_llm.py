@@ -9,8 +9,10 @@ in section 22.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -21,6 +23,10 @@ from .registry import ModelSpec
 
 class LocalLLMUnavailable(Exception):
     """Raised when the local inference server can't be reached."""
+
+
+class LocalDeadlineExceeded(LocalLLMUnavailable):
+    """The request's time budget ran out; says nothing about server health."""
 
 
 @dataclass
@@ -54,13 +60,16 @@ def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 45.0) -> Loc
         "model": spec.model_name,
         "prompt": prompt + system_suffix,
         "stream": False,
+        # Ollama's default window is small and it drops overflowing input
+        # silently, so always ask for the size the router planned around.
+        "options": {"num_ctx": spec.context_window},
     }).encode("utf-8")
 
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ConnectionRefusedError) as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:  # URLError/timeouts are OSErrors
         raise LocalLLMUnavailable(f"Could not reach local LLM at {url}: {e}") from e
 
     raw_text = data.get("response", "")
@@ -106,21 +115,31 @@ def _extract_confidence(text: str) -> Optional[float]:
 # dead Ollama instance doesn't degrade every concurrent request.
 import asyncio  # noqa: E402
 
-from .retry import CircuitBreaker, retry_async  # noqa: E402
+from .retry import CircuitBreaker, CircuitOpenError, retry_async  # noqa: E402
 
 local_llm_breaker = CircuitBreaker(failure_threshold=5, reset_after_s=30.0)
 
 
 async def call_local_llm_async(
-    spec: ModelSpec, prompt: str, timeout_s: float = 45.0, max_attempts: int = 2
+    spec: ModelSpec, prompt: str, timeout_s: float = 45.0, max_attempts: int = 2,
+    deadline: Optional[float] = None,
 ) -> LocalLLMResponse:
+    """`deadline` (time.monotonic()) bounds all attempts together."""
     async def attempt():
-        return await asyncio.to_thread(call_local_llm, spec, prompt, timeout_s)
+        remaining = timeout_s if deadline is None else min(timeout_s, deadline - time.monotonic())
+        if remaining <= 0:
+            raise LocalDeadlineExceeded("no time left for the local model")
+        return await asyncio.to_thread(call_local_llm, spec, prompt, remaining)
 
-    return await retry_async(
-        attempt,
-        retryable_exceptions=(LocalLLMUnavailable,),
-        max_attempts=max_attempts,
-        base_delay_s=0.5,
-        breaker=local_llm_breaker,
-    )
+    try:
+        return await retry_async(
+            attempt,
+            retryable_exceptions=(LocalLLMUnavailable,),
+            permanent_exceptions=(LocalDeadlineExceeded,),
+            max_attempts=max_attempts,
+            base_delay_s=0.5,
+            breaker=local_llm_breaker,
+        )
+    except CircuitOpenError as e:
+        # Same outcome for callers as an unreachable server: fail over.
+        raise LocalLLMUnavailable(f"local model circuit breaker is open: {e}") from e

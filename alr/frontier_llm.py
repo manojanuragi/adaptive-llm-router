@@ -25,11 +25,14 @@ without touching the router.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -42,10 +45,22 @@ ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_API_VERSION = "2023-06-01"
 TRANSPORT_ENV_VAR = "ALR_FRONTIER_TRANSPORT"
 DEFAULT_TRANSPORT = "cli"
+DEFAULT_MAX_TOKENS = int(os.environ.get("ALR_FRONTIER_MAX_TOKENS", 8192))  # "api" transport only
+# Client errors where an identical retry can only fail again.
+PERMANENT_HTTP_STATUSES = {400, 401, 403, 404, 413, 422}
 
 
 class FrontierLLMError(Exception):
     pass
+
+
+class FrontierPermanentError(FrontierLLMError):
+    """Retrying the same call can't succeed (bad credentials or request,
+    missing CLI, time budget spent). Never retried, never trips the breaker."""
+
+
+def _error_for_status(status: Any):
+    return FrontierPermanentError if status in PERMANENT_HTTP_STATUSES else FrontierLLMError
 
 
 class FrontierAuthError(FrontierLLMError):
@@ -62,6 +77,7 @@ class FrontierLLMResponse:
     input_tokens: int = 0
     output_tokens: int = 0
     cost_usd: Optional[float] = None  # authoritative cost, when the transport reports one
+    truncated: bool = False  # stopped at the output token limit
 
 
 def _resolve_transport(spec: ModelSpec) -> str:
@@ -132,7 +148,7 @@ def call_frontier_llm(
     spec: ModelSpec,
     prompt: str,
     api_key: Optional[str] = None,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_s: float = 120.0,
 ) -> FrontierLLMResponse:
     transport = _resolve_transport(spec)
@@ -153,24 +169,32 @@ def call_frontier_llm(
 def _call_frontier_llm_cli(
     spec: ModelSpec,
     prompt: str,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_s: float = 120.0,
 ) -> FrontierLLMResponse:
     if shutil.which(CLAUDE_CLI_BIN) is None:
-        raise FrontierLLMError(
+        raise FrontierPermanentError(
             f"'{CLAUDE_CLI_BIN}' CLI not found on PATH. Install Claude Code "
             "and run `claude login`, or set ALR_FRONTIER_TRANSPORT=api with "
             "ANTHROPIC_API_KEY for a headless environment."
         )
 
+    # The prompt goes over stdin, never argv: a task starting with "--" would
+    # otherwise be parsed as a CLI option, and argv is visible in `ps` and
+    # size-limited. The neutral cwd keeps the CLI from loading this project's
+    # CLAUDE.md / .mcp.json into every completion.
     cmd = [
-        CLAUDE_CLI_BIN, "-p", prompt,
+        CLAUDE_CLI_BIN, "-p",
         "--output-format", "json",
         "--model", spec.model_name,
         "--restricted",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        with tempfile.TemporaryDirectory(prefix="alr-claude-") as workdir:
+            proc = subprocess.run(
+                cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                timeout=timeout_s, check=False, cwd=workdir,
+            )
     except subprocess.TimeoutExpired as e:
         raise FrontierLLMError(f"claude CLI timed out after {timeout_s}s") from e
 
@@ -191,14 +215,18 @@ def _call_frontier_llm_cli(
         if data is not None and data.get("is_error"):
             status = data.get("api_error_status")
             suffix = f" (HTTP {status})" if status else ""
-            raise FrontierLLMError(f"claude CLI reported an error{suffix}: {data.get('result')}")
-        raise FrontierLLMError(f"claude CLI exited {proc.returncode}: {proc.stderr.strip()}")
+            raise _error_for_status(status)(f"claude CLI reported an error{suffix}: {data.get('result')}")
+        stderr = proc.stderr.strip()
+        error = FrontierPermanentError if "unknown option" in stderr else FrontierLLMError
+        raise error(f"claude CLI exited {proc.returncode}: {stderr}")
 
     if data is None:
         raise FrontierLLMError(f"Could not parse claude CLI output: {proc.stdout[:500]}")
 
     if data.get("is_error"):
-        raise FrontierLLMError(f"claude CLI reported an error: {data.get('result')}")
+        raise _error_for_status(data.get("api_error_status"))(
+            f"claude CLI reported an error: {data.get('result')}"
+        )
 
     usage = data.get("usage", {})
     return FrontierLLMResponse(
@@ -207,6 +235,7 @@ def _call_frontier_llm_cli(
         input_tokens=usage.get("input_tokens", 0),
         output_tokens=usage.get("output_tokens", 0),
         cost_usd=data.get("total_cost_usd"),
+        truncated=data.get("stop_reason") == "max_tokens",
     )
 
 
@@ -214,7 +243,7 @@ def _call_frontier_llm_api(
     spec: ModelSpec,
     prompt: str,
     api_key: Optional[str],
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_s: float = 120.0,
 ) -> FrontierLLMResponse:
     """Raw Anthropic Messages API call — stdlib urllib only, no `anthropic`
@@ -223,7 +252,7 @@ def _call_frontier_llm_api(
     `claude login` session isn't available.
     """
     if not api_key:
-        raise FrontierLLMError(
+        raise FrontierPermanentError(
             f"{TRANSPORT_ENV_VAR}=api requires ANTHROPIC_API_KEY to be set "
             "(or pass api_key explicitly)."
         )
@@ -248,10 +277,10 @@ def _call_frontier_llm_api(
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", errors="replace")
-        raise FrontierLLMError(f"Anthropic API returned {e.code}: {detail[:500]}") from e
-    except (urllib.error.URLError, TimeoutError) as e:
+        raise _error_for_status(e.code)(f"Anthropic API returned {e.code}: {detail[:500]}") from e
+    except (OSError, http.client.HTTPException) as e:  # URLError/timeouts are OSErrors
         raise FrontierLLMError(f"Could not reach Anthropic API: {e}") from e
-    except json.JSONDecodeError as e:
+    except ValueError as e:
         raise FrontierLLMError(f"Could not parse Anthropic API response: {e}") from e
 
     text = "".join(
@@ -267,22 +296,23 @@ def _call_frontier_llm_api(
         # the Claude CLI's JSON output does — pipeline.py falls back to
         # estimate_cost() below whenever cost_usd is None.
         cost_usd=None,
+        truncated=data.get("stop_reason") == "max_tokens",
     )
 
 
 def estimate_cost(spec: ModelSpec, input_tokens: int, output_tokens: int) -> float:
-    """Fallback estimate from the registry's blended rate — used whenever a
+    """Fallback estimate from the registry's rates (separate input/output
+    rates if configured, else the blended one) — used whenever a
     connector doesn't report authoritative cost (always true for the "api"
     transport; only true for "cli" if total_cost_usd is ever missing).
     """
-    total_1k = (input_tokens + output_tokens) / 1000.0
-    return round(total_1k * spec.cost_per_1k_tokens, 6)
+    return round((input_tokens * spec.input_rate + output_tokens * spec.output_rate) / 1000.0, 6)
 
 
 # --- Async wrapper -----------------------------------------------------
 import asyncio  # noqa: E402
 
-from .retry import CircuitBreaker, retry_async  # noqa: E402
+from .retry import CircuitBreaker, CircuitOpenError, retry_async  # noqa: E402
 
 frontier_llm_breaker = CircuitBreaker(failure_threshold=5, reset_after_s=30.0)
 
@@ -291,17 +321,27 @@ async def call_frontier_llm_async(
     spec: ModelSpec,
     prompt: str,
     api_key: Optional[str] = None,
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_s: float = 120.0,
     max_attempts: int = 3,
+    deadline: Optional[float] = None,
 ) -> FrontierLLMResponse:
+    """`deadline` (time.monotonic()) bounds all attempts together, so retries
+    can't keep spending after the caller's proxy has given up."""
     async def attempt():
-        return await asyncio.to_thread(call_frontier_llm, spec, prompt, api_key, max_tokens, timeout_s)
+        remaining = timeout_s if deadline is None else min(timeout_s, deadline - time.monotonic())
+        if remaining <= 0:
+            raise FrontierPermanentError("request time budget exhausted before the frontier call")
+        return await asyncio.to_thread(call_frontier_llm, spec, prompt, api_key, max_tokens, remaining)
 
-    return await retry_async(
-        attempt,
-        retryable_exceptions=(FrontierLLMError,),
-        max_attempts=max_attempts,
-        base_delay_s=1.0,
-        breaker=frontier_llm_breaker,
-    )
+    try:
+        return await retry_async(
+            attempt,
+            retryable_exceptions=(FrontierLLMError,),
+            permanent_exceptions=(FrontierPermanentError,),
+            max_attempts=max_attempts,
+            base_delay_s=1.0,
+            breaker=frontier_llm_breaker,
+        )
+    except CircuitOpenError as e:
+        raise FrontierLLMError(f"frontier circuit breaker is open: {e}") from e

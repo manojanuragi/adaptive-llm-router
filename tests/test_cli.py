@@ -128,6 +128,8 @@ class TestBinAlrWrapper(unittest.TestCase):
     def test_invocation_through_a_symlink_from_an_unrelated_directory(self):
         symlink_path = os.path.join(self._tmpdir.name, "alr")
         os.symlink(ALR_BIN, symlink_path)
+        # `git status` outside a repo is a (correctly reported) failure.
+        subprocess.run(["git", "init", "-q", self._tmpdir.name], check=True)
         proc = self._run_bin_alr(
             symlink_path, cwd=self._tmpdir.name, db_path=os.path.join(self._tmpdir.name, "traces.db"),
         )

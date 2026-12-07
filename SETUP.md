@@ -132,7 +132,7 @@ pip install -r requirements.txt
 # labeled key:identity for per-caller usage tracking (see step 9):
 export ALR_API_KEYS="your-key-here"
 
-uvicorn alr.api:app --reload
+ALR_ALLOW_NO_AUTH=1 uvicorn alr.api:app --reload
 ```
 
 **The app will refuse to start** if it has a cloud-capable model

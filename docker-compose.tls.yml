@@ -1,0 +1,20 @@
+# Public HTTPS in front of the stack, with automatic certificates (Caddy).
+# Point the domain's DNS at this server, open ports 80 and 443, then:
+#
+#   ALR_DOMAIN=alr.example.com docker compose \
+#     -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+services:
+  caddy:
+    image: caddy:2-alpine
+    command: caddy reverse-proxy --from ${ALR_DOMAIN:?set ALR_DOMAIN} --to nginx:8000
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+    depends_on:
+      - nginx
+    restart: unless-stopped
+
+volumes:
+  caddy_data:

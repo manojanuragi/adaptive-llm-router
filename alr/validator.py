@@ -194,7 +194,7 @@ class Validator:
             reasons.extend(f"hard failure: {h}" for h in hard)
 
         threshold = self.registry.threshold_for(category)
-        should_escalate = bool(hard) or confidence < threshold
+        should_escalate = bool(hard) or round(confidence, 6) < threshold
         if should_escalate:
             reasons.append(f"confidence {confidence:.2f} < threshold {threshold:.2f} → escalate")
 
@@ -206,6 +206,16 @@ class Validator:
             agreement=None if agreement is None else round(agreement, 3),
             threshold=threshold,
         )
+
+    def local_can_pass(self, model_name: str, category: str) -> bool:
+        """Could any answer from this model clear the escalation threshold?
+        If not, running it first only adds latency before the frontier call."""
+        prior = self.registry.expected_quality(model_name, category)
+        with_report = (prior * PRIOR_WEIGHT + SELF_REPORT_CAP * SELF_REPORT_WEIGHT) / (PRIOR_WEIGHT + SELF_REPORT_WEIGHT)
+        best = max(prior, with_report)
+        if self.registry.self_consistency_samples > 1:
+            best += self.registry.self_consistency_gray_zone  # extra samples may rescue a borderline score
+        return round(best, 6) >= self.registry.threshold_for(category)
 
     def is_borderline(self, result: ValidationResult) -> bool:
         """True when extra self-consistency samples could change the verdict."""
