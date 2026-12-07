@@ -7,17 +7,47 @@ only depends on RouteDecision.
 """
 from __future__ import annotations
 
-from typing import List
+from typing import List, Optional
 
 from .models import Privacy, RouteDecision, RouteTier, TaskEnvelope, TaskFeatures
-from .registry import ModelRegistry
+from .registry import ModelRegistry, ModelSpec
+from .validator import Validator
+
+
+# Room left in the local model's window for its answer.
+LOCAL_OUTPUT_TOKENS = 1024
+# Conservative for code and logs (English prose is nearer 4).
+CHARS_PER_TOKEN = 3
+
+
+def local_prompt_chars(spec: ModelSpec) -> int:
+    """Longest prompt that fits the model's window; past it Ollama silently
+    drops input and answers from what is left."""
+    return max(0, spec.context_window - LOCAL_OUTPUT_TOKENS) * CHARS_PER_TOKEN
 
 
 class AdaptiveRouter:
     def __init__(self, registry: ModelRegistry):
         self.registry = registry
+        self.validator = Validator(registry)
 
     def route(self, envelope: TaskEnvelope, features: TaskFeatures) -> RouteDecision:
+        decision = self._route(envelope, features)
+        if decision.route != RouteTier.TOOL:
+            # Analyzer evidence goes last so the decisive reason stays first.
+            decision.reason.append(
+                f"classified as '{features.category}' "
+                f"(confidence {features.classification_confidence:.2f}, complexity {features.complexity:.2f})"
+            )
+            decision.reason.extend(features.signals)
+        return decision
+
+    def escalation_target(self, category: str):
+        """Best cloud model for this category, or None if none registered."""
+        cloud_models = self.registry.cloud_capable_models()
+        return self._best_model(cloud_models, category) if cloud_models else None
+
+    def _route(self, envelope: TaskEnvelope, features: TaskFeatures) -> RouteDecision:
         reasons: List[str] = []
 
         # Tier 0 — deterministic tool always wins if one matched. Section 5:
@@ -81,6 +111,22 @@ class AdaptiveRouter:
                 alternatives=[m.name for m in (cloud_models if route == RouteTier.FRONTIER else local_models) if m.name != chosen.name],
             )
 
+        # Skip the local model when its answer could never be accepted: the
+        # user would wait for it and then pay for the frontier call anyway.
+        if local_models and cloud_models:
+            skip = self._why_skip_local(envelope, features, self._best_model(local_models, features.category))
+            if skip:
+                chosen = self._best_model(cloud_models, features.category)
+                return RouteDecision(
+                    trace_id=envelope.trace_id,
+                    route=RouteTier.FRONTIER,
+                    model=chosen.name,
+                    reason=[skip],
+                    confidence=self.registry.expected_quality(chosen.name, features.category),
+                    estimated_cost=0.0,
+                    alternatives=[m.name for m in local_models],
+                )
+
         # Default: try local first, cheapest tier that's plausible.
         # (Escalation on low confidence happens later in the pipeline —
         # this is the *initial* route, not the final word. Section 10/11.)
@@ -110,6 +156,16 @@ class AdaptiveRouter:
             confidence=self.registry.expected_quality(chosen.name, features.category),
             estimated_cost=0.0,
         )
+
+    def _why_skip_local(self, envelope: TaskEnvelope, features: TaskFeatures, local: ModelSpec) -> Optional[str]:
+        if features.predicted_hard:
+            return "classifier predicts the task is too hard for the local model"
+        size = len(envelope.task) + len(str(envelope.payload.get("context_text") or ""))
+        if size > local_prompt_chars(local):
+            return f"input ({size} chars) does not fit {local.name}'s context window"
+        if not self.validator.local_can_pass(local.name, features.category):
+            return f"{local.name} cannot reach the confidence threshold for '{features.category}'"
+        return None
 
     def _best_model(self, candidates, category: str):
         return max(candidates, key=lambda m: self.registry.expected_quality(m.name, category))

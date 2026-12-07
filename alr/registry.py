@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -26,6 +26,18 @@ class ModelSpec:
     privacy: str  # "high" (local-only) | "cloud"
     endpoint: Optional[str] = None  # required for local providers (e.g. Ollama)
     transport: Optional[str] = None  # frontier only: "cli" | "api"; None = use ALR_FRONTIER_TRANSPORT env (default "cli")
+    context_window: int = 8192  # local only: requested as Ollama's num_ctx
+    # Optional split rates; unset falls back to the blended cost_per_1k_tokens.
+    input_cost_per_1k: Optional[float] = None
+    output_cost_per_1k: Optional[float] = None
+
+    @property
+    def input_rate(self) -> float:
+        return self.cost_per_1k_tokens if self.input_cost_per_1k is None else self.input_cost_per_1k
+
+    @property
+    def output_rate(self) -> float:
+        return self.cost_per_1k_tokens if self.output_cost_per_1k is None else self.output_cost_per_1k
 
 
 class ModelRegistry:
@@ -35,6 +47,10 @@ class ModelRegistry:
 
         self._models: Dict[str, ModelSpec] = {}
         for name, cfg in raw.get("models", {}).items():
+            # Where the local server lives depends on the deployment, not the
+            # model list ("localhost" inside a container is the container).
+            is_local = cfg["provider"] == "local"
+            endpoint = (os.environ.get("OLLAMA_URL") if is_local else None) or cfg.get("endpoint")
             self._models[name] = ModelSpec(
                 name=name,
                 provider=cfg["provider"],
@@ -43,12 +59,15 @@ class ModelRegistry:
                 cost_per_1k_tokens=float(cfg.get("cost_per_1k_tokens", 0.0)),
                 latency_ms_p50=int(cfg.get("latency_ms_p50", 1000)),
                 privacy=cfg.get("privacy", "cloud"),
-                endpoint=cfg.get("endpoint"),
+                endpoint=endpoint,
                 transport=cfg.get("transport"),
+                context_window=int(cfg.get("context_window", 8192)),
+                input_cost_per_1k=cfg.get("input_cost_per_1k"),
+                output_cost_per_1k=cfg.get("output_cost_per_1k"),
             )
 
         self._capability_matrix: Dict[str, Dict[str, float]] = raw.get("capability_matrix", {})
-        self._escalation_cfg: Dict[str, float] = raw.get("escalation", {})
+        self._escalation_cfg: Dict[str, Any] = raw.get("escalation", {}) or {}
 
     def get(self, name: str) -> Optional[ModelSpec]:
         return self._models.get(name)
@@ -78,3 +97,21 @@ class ModelRegistry:
     @property
     def complexity_frontier_threshold(self) -> float:
         return float(self._escalation_cfg.get("complexity_frontier_threshold", 0.80))
+
+    def threshold_for(self, category: str) -> float:
+        """Escalation threshold for one category, falling back to the global one.
+
+        Lets you demand more of the local model where mistakes are costly
+        (e.g. code_generation) and less where it's near frontier parity.
+        """
+        per_category = self._escalation_cfg.get("category_thresholds") or {}
+        return float(per_category.get(category, self.confidence_threshold))
+
+    @property
+    def self_consistency_samples(self) -> int:
+        """Total local samples to draw for a borderline result (1 = off)."""
+        return max(1, int(self._escalation_cfg.get("self_consistency_samples", 1)))
+
+    @property
+    def self_consistency_gray_zone(self) -> float:
+        return float(self._escalation_cfg.get("self_consistency_gray_zone", 0.08))

@@ -30,12 +30,22 @@ spec:
           image: adaptive-llm-router-alr:latest  # replace with your registry/tag before applying
           ports:
             - containerPort: 8000
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           envFrom:
             - secretRef:
                 name: alr-secrets
           env:
-            - name: ALR_WORKSPACE_ROOT
-              value: /workspace
+            - name: ALR_FRONTIER_TRANSPORT  # the image has no `claude` CLI
+              value: api
+            # Bring your own Ollama (not included in k8s/). Until it is
+            # reachable, local-tier tasks fail over to the paid frontier tier.
+            - name: OLLAMA_URL
+              value: http://ollama:11434
+            - name: ALR_DAILY_BUDGET_USD
+              value: "5"
           volumeMounts:
             - name: models-config
               mountPath: /app/alr/config/models.yaml

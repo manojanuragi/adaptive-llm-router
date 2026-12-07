@@ -23,6 +23,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict
 
+from .logging_config import get_logger
+
+log = get_logger("rate_limit")
+
+# Only reachable with auth off, where buckets are keyed by client address.
+MAX_BUCKETS = 10_000
+
 
 @dataclass
 class _Bucket:
@@ -45,6 +52,9 @@ class TokenBucketRateLimiter:
         with self._lock:
             bucket = self._buckets.get(key)
             if bucket is None:
+                if len(self._buckets) >= MAX_BUCKETS:
+                    for stale in sorted(self._buckets, key=lambda k: self._buckets[k].last_refill)[:MAX_BUCKETS // 10]:
+                        del self._buckets[stale]
                 bucket = _Bucket(tokens=float(self.capacity - 1), last_refill=now)
                 self._buckets[key] = bucket
                 return True
@@ -118,13 +128,18 @@ class RedisRateLimiter:
         self.key_prefix = key_prefix
         self.idle_ttl_s = idle_ttl_s
         self._script = redis_client.register_script(_TOKEN_BUCKET_LUA)
+        self._fallback = TokenBucketRateLimiter(capacity, refill_per_second)
 
     def allow(self, key: str) -> bool:
-        result = self._script(
-            keys=[f"{self.key_prefix}{key}"],
-            args=[self.capacity, self.refill_per_second, time.time(), self.idle_ttl_s],
-        )
-        return bool(int(result))
+        try:
+            result = self._script(
+                keys=[f"{self.key_prefix}{key}"],
+                args=[self.capacity, self.refill_per_second, time.time(), self.idle_ttl_s],
+            )
+            return bool(int(result))
+        except Exception as e:  # noqa: BLE001 - keep limiting per process while Redis is down
+            log.warning(f"Redis rate limiter unavailable, limiting per process: {e}")
+            return self._fallback.allow(key)
 
 
 def build_rate_limiter(capacity: int = 60, refill_per_second: float = 1.0):
@@ -140,7 +155,7 @@ def build_rate_limiter(capacity: int = 60, refill_per_second: float = 1.0):
     try:
         import redis  # type: ignore
 
-        client = redis.Redis.from_url(redis_url)
+        client = redis.Redis.from_url(redis_url, socket_timeout=1, socket_connect_timeout=1)
         client.ping()
         return RedisRateLimiter(client, capacity=capacity, refill_per_second=refill_per_second)
     except Exception:  # noqa: BLE001 — any connectivity/import failure falls back, doesn't crash startup

@@ -11,15 +11,15 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-api.lock .
+RUN pip install --no-cache-dir -r requirements-api.lock
 
 COPY alr/ ./alr/
 COPY demo.py pipeline_demo.py ./
 
-# Workspace root for Tier-0 filesystem tools (git/grep/ls) — mount your
-# actual repo here at runtime with -v $(pwd):/workspace if you want the
-# tools to operate on real code rather than this empty default.
+# Root for the Tier-0 workspace tools (git/grep/ls). Empty by default; the
+# API also denies these tools unless ALR_API_WORKSPACE_TOOLS=1. If you mount a
+# repo here, every API key can read it, so leave out .env and other secrets.
 RUN mkdir -p /workspace && chown -R alr:alr /workspace /app
 ENV ALR_WORKSPACE_ROOT=/workspace
 

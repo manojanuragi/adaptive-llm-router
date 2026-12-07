@@ -1,28 +1,12 @@
-# Core engine (alr/analyzer.py, router.py, validator.py, context.py,
-# tools.py, tracing.py, pipeline.py, local_llm.py, frontier_llm.py) needs
-# only this:
-PyYAML>=6.0
+# Everything for development. The engine itself needs only PyYAML.
+-r requirements-api.txt
 
-# Everything below is only needed for the HTTP API layer (alr/api.py).
-# The engine works as a plain Python library without them — see demo.py.
-fastapi>=0.110
-uvicorn[standard]>=0.29
-pydantic>=2.5
-
-# Required for horizontal autoscaling — a shared Postgres trace store
-# (DATABASE_URL) and shared Redis rate limiter (REDIS_URL) are what let
-# more than one replica share state correctly; see README "Autoscaling".
-# Both fall back gracefully to SQLite/in-memory if their env var isn't
-# set, so installing these has no effect on single-replica local dev.
-psycopg[binary]>=3.1
-redis>=5.0
-
-# Optional: dev/test tooling (stdlib unittest works fine without these)
 pytest>=8.0
+httpx  # FastAPI's TestClient
 
-# Optional: only needed for alr_mcp_server.py — exposes ALR's routing
-# pipeline as an MCP tool Claude Code (or any MCP client) can call
-# mid-conversation. Pinned <2 because mcp 2.x renamed FastMCP to
+# Only for alr_mcp_server.py. Pinned <2 because mcp 2.x renamed FastMCP to
 # MCPServer with a different API; see SETUP.md "Use ALR as a tool inside
 # Claude".
 mcp<2
+
+# Only to retrain the router: pip install scikit-learn (training/train_router.py)

@@ -66,6 +66,7 @@ def retry_sync(
     max_attempts: int = 3,
     base_delay_s: float = 0.5,
     breaker: Optional[CircuitBreaker] = None,
+    permanent_exceptions: Tuple[Type[BaseException], ...] = (),
 ) -> T:
     last_exc: Optional[BaseException] = None
     for attempt in range(1, max_attempts + 1):
@@ -76,6 +77,10 @@ def retry_sync(
             if breaker is not None:
                 breaker.on_success()
             return result
+        except permanent_exceptions:
+            # Retrying can't help (bad credentials, invalid request), and one
+            # caller's bad request must not open the breaker for everyone.
+            raise
         except retryable_exceptions as e:
             last_exc = e
             if breaker is not None:
@@ -92,6 +97,7 @@ async def retry_async(
     max_attempts: int = 3,
     base_delay_s: float = 0.5,
     breaker: Optional[CircuitBreaker] = None,
+    permanent_exceptions: Tuple[Type[BaseException], ...] = (),
 ) -> T:
     last_exc: Optional[BaseException] = None
     for attempt in range(1, max_attempts + 1):
@@ -102,6 +108,10 @@ async def retry_async(
             if breaker is not None:
                 breaker.on_success()
             return result
+        except permanent_exceptions:
+            # Retrying can't help (bad credentials, invalid request), and one
+            # caller's bad request must not open the breaker for everyone.
+            raise
         except retryable_exceptions as e:
             last_exc = e
             if breaker is not None:

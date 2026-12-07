@@ -14,7 +14,9 @@ services:
   nginx:
     image: nginx:1.27-alpine
     ports:
-      - "8000:8000"
+      # Localhost only: this is plain HTTP. For public access use
+      # docker-compose.tls.yml, which puts HTTPS in front.
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
@@ -28,23 +30,27 @@ services:
     # nginx above; for single-replica local debugging without nginx, run
     # `docker compose run --rm -p 8000:8000 alr` instead.
     environment:
-      - ALR_API_KEYS=${ALR_API_KEYS:-dev-key-change-me}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - ALR_WORKSPACE_ROOT=/workspace
-      - DATABASE_URL=postgresql://alr:alr@postgres:5432/alr
+      - ALR_API_KEYS=${ALR_API_KEYS:?set ALR_API_KEYS in .env, e.g. from openssl rand -hex 32}
+      # The image has no `claude` CLI, so the frontier tier uses the API.
+      - ALR_FRONTIER_TRANSPORT=api
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY in .env}
+      - ALR_DAILY_BUDGET_USD=${ALR_DAILY_BUDGET_USD:-5}
+      - OLLAMA_URL=http://ollama:11434
+      - DATABASE_URL=postgresql://alr:${POSTGRES_PASSWORD:-alr}@postgres:5432/alr
       - REDIS_URL=redis://redis:6379/0
-    volumes:
-      - ./:/workspace:ro   # mount your repo read-only so git/grep tools work
     depends_on:
-      - ollama
-      - postgres
-      - redis
+      ollama:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   ollama:
+    # No published port: Ollama has no auth. Download the model once with
+    #   docker compose exec ollama ollama pull llama3.2:3b
     image: ollama/ollama:latest
-    ports:
-      - "11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     restart: unless-stopped
@@ -53,7 +59,7 @@ services:
     image: postgres:16-alpine
     environment:
       - POSTGRES_USER=alr
-      - POSTGRES_PASSWORD=alr
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-alr}  # not reachable from outside the compose network
       - POSTGRES_DB=alr
     volumes:
       - postgres_data:/var/lib/postgresql/data

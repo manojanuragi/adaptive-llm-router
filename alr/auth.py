@@ -74,7 +74,9 @@ def verify_api_key(provided: Optional[str], valid_keys: Iterable[str]) -> bool:
         return True
     if not provided:
         return False
-    return any(hmac.compare_digest(provided, k) for k in valid_keys)
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str.
+    given = provided.encode("utf-8", "surrogateescape")
+    return any(hmac.compare_digest(given, k.encode("utf-8", "surrogateescape")) for k in valid_keys)
 
 
 def resolve_caller_id(provided: Optional[str], valid_keys: Dict[str, str]) -> str:

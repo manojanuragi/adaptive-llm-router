@@ -94,6 +94,10 @@ def run_tasks() -> list:
 def main() -> None:
     HISTORY_DIR.mkdir(parents=True, exist_ok=True)
     rows = run_tasks()
+    failed = [r for r in rows if not r["success"]]
+    if failed:
+        # Fail the job instead of recording $0.00 as if it were a measurement.
+        sys.exit("benchmark task(s) failed, nothing recorded:\n" + json.dumps(failed, indent=2))
 
     total_cost = sum(r["cost"] for r in rows)
     total_baseline = sum(r["baseline_cost"] for r in rows)

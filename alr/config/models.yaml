@@ -9,6 +9,7 @@ models:
     capabilities: [coding, summarization, extraction, log_analysis, classification]
     cost_per_1k_tokens: 0.0            # "free" but see effective-cost note in README
     latency_ms_p50: 800
+    context_window: 8192                # tokens requested from Ollama (num_ctx); bigger needs more RAM
     privacy: high                       # never leaves the machine
 
   claude:
@@ -16,6 +17,8 @@ models:
     model_name: claude-sonnet-5
     capabilities: [coding, architecture, reasoning, debugging, security_review]
     cost_per_1k_tokens: 0.006           # placeholder — set to your real rate card
+    # input_cost_per_1k / output_cost_per_1k: set both for accurate cost
+    # tracking and ALR_DAILY_BUDGET_USD on the "api" transport.
     latency_ms_p50: 2500
     privacy: cloud
     # transport: cli                    # optional: "cli" (default, needs `claude login`)
@@ -35,6 +38,7 @@ capability_matrix:
     code_debugging: 0.65
     code_generation: 0.75
     planning: 0.60
+    code_explanation: 0.85
     log_analysis: 0.90
     summarization: 0.92
     classification: 0.90
@@ -48,6 +52,7 @@ capability_matrix:
     code_debugging: 0.95
     code_generation: 0.96
     planning: 0.95
+    code_explanation: 0.96
     log_analysis: 0.96
     summarization: 0.97
     classification: 0.95
@@ -60,3 +65,15 @@ capability_matrix:
 escalation:
   confidence_threshold: 0.70
   complexity_frontier_threshold: 0.80   # complexity above this skips local entirely
+  # Per-category overrides of confidence_threshold — stricter where a wrong
+  # local answer is expensive, looser where local is near frontier parity.
+  category_thresholds:
+    code_generation: 0.75
+    code_debugging: 0.75
+    data_extraction: 0.65
+  # Self-consistency voting (section 22, "local model overconfidence"):
+  # when a local result's confidence lands within gray_zone of its
+  # threshold, draw this many total samples and score their agreement.
+  # 1 = off. Each extra sample is another local inference call.
+  self_consistency_samples: 1
+  self_consistency_gray_zone: 0.08

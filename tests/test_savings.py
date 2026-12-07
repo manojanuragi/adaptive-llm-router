@@ -71,9 +71,11 @@ class TestComputeSavings(unittest.TestCase):
         self.pipeline._compute_savings(result)
         self.assertEqual(result.tokens_saved, 800)
         self.assertEqual(result.tokens_saved_pct, 80.0)
-        self.assertEqual(result.cost_saved_pct, 80.0)
-        expected_baseline = round((300 + 800) / 1000 * FRONTIER_RATE, 6)
-        self.assertAlmostEqual(result.baseline_cost, expected_baseline)
+        # Baseline = what was really billed + the input that was never sent.
+        saved = 800 / 1000 * FRONTIER_RATE
+        self.assertAlmostEqual(result.cost_saved, saved)
+        self.assertAlmostEqual(result.baseline_cost, 0.01 + saved)
+        self.assertAlmostEqual(result.cost_saved_pct, round(saved / (0.01 + saved) * 100, 2))
 
     def test_frontier_result_without_context_compression_has_no_savings(self):
         result = ExecutionResult(

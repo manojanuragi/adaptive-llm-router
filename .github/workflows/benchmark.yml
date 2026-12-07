@@ -59,11 +59,11 @@ jobs:
       - uses: actions/setup-node@v4
         if: steps.auth.outputs.mode == 'cli'
         with:
-          node-version: "20"
+          node-version: "22"  # required by current Claude Code releases
 
       - name: Install Claude Code CLI
         if: steps.auth.outputs.mode == 'cli'
-        run: npm install -g @anthropic-ai/claude-code
+        run: npm install -g @anthropic-ai/claude-code@2.1.337 && claude --version
 
       - name: Run savings benchmark
         env:

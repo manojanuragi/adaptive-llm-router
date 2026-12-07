@@ -12,9 +12,10 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Iterable, List, Optional
 
 from .models import TaskEnvelope
+from .tools import TOOL_REGISTRY
 
 
 class PolicyDecision(str, Enum):
@@ -44,10 +45,16 @@ HIGH_RISK_PATTERNS = [
 
 # Tool names that are ALWAYS denied outright — never even reach approval,
 # because this MVP has no execution sandbox to make them safe.
-DENIED_TOOLS = {
-    # currently empty by default; add tool names here to hard-block them
-    # regardless of approval, e.g. "shell_exec" if you ever add one.
-}
+# Extend per engine with PolicyEngine(denied_tools=...), as alr/api.py does.
+DENIED_TOOLS: frozenset = frozenset()
+
+# Questions *about* a risky operation ("Explain what git push does") are not
+# requests to perform it. LLM tiers only return text and cannot execute
+# anything, so these may go through; tool calls never get this exemption.
+INFORMATIONAL = re.compile(
+    r"^\s*(please\s+)?(explain|describe|summari[sz]e|what|why|how|when|which|who|compare|"
+    r"define|document|tell me (about|how|why|what)|is it|should i)\b"
+)
 
 # Tool names that always require human approval, independent of text match.
 APPROVAL_REQUIRED_TOOLS = {
@@ -62,17 +69,24 @@ class PolicyEngine:
     the pipeline. If no callback is provided, REQUIRE_APPROVAL == DENY.
     """
 
-    def __init__(self, approval_callback: Optional[Callable[[TaskEnvelope, str], bool]] = None):
+    def __init__(
+        self,
+        approval_callback: Optional[Callable[[TaskEnvelope, str], bool]] = None,
+        denied_tools: Iterable[str] = (),
+    ):
         self.approval_callback = approval_callback
+        self.denied_tools = DENIED_TOOLS | frozenset(denied_tools)
 
     def evaluate(self, envelope: TaskEnvelope, tool_or_model: Optional[str] = None) -> PolicyResult:
         reasons: List[str] = []
         text = envelope.task.lower()
 
-        if tool_or_model in DENIED_TOOLS:
-            return PolicyResult(PolicyDecision.DENY, [f"tool '{tool_or_model}' is hard-denied by policy"])
+        if tool_or_model in self.denied_tools:
+            return PolicyResult(PolicyDecision.DENY, [f"tool '{tool_or_model}' is disabled by policy"])
 
         matched_labels = [label for pattern, label in HIGH_RISK_PATTERNS if re.search(pattern, text)]
+        if tool_or_model not in TOOL_REGISTRY and INFORMATIONAL.search(text):
+            matched_labels = []
         requires_approval = bool(matched_labels) or tool_or_model in APPROVAL_REQUIRED_TOOLS
 
         if not requires_approval:
