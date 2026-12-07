@@ -16,7 +16,7 @@ flowchart TD
     B -- yes --> T0[Run tool directly\ngit / grep / parse / tests\ncost: $0]
     B -- no --> C{privacy = restricted?}
     C -- yes --> D[Local model only\nnever leaves this machine]
-    C -- no --> E{high risk OR\ncomplexity above threshold?}
+    C -- no --> E{high risk, complex, predicted hard,\ntoo big for the local model, or\nlocal could never pass?}
     E -- yes --> F[Frontier tier\nClaude]
     E -- no --> G[Local tier\nOllama]
     G --> H{Local call succeeded?}
@@ -47,8 +47,7 @@ Three tiers, cheapest first:
 ## Module layering
 
 Each module only depends on the ones below it — swap any single piece
-(e.g. replace the rule-based router with a learned classifier) without
-touching the rest:
+(e.g. the classifier or a model connector) without touching the rest:
 
 ```mermaid
 flowchart BT
@@ -56,12 +55,15 @@ flowchart BT
     registry --> tools[tools.py\nTier 0]
     registry --> local_llm[local_llm.py\nTier 1: Ollama]
     registry --> frontier_llm[frontier_llm.py\nTier 2: Claude CLI / API]
-    models --> analyzer[analyzer.py\nkeyword classification]
-    registry --> router[router.py\nAdaptiveRouter, Strategy A]
+    rules[rules.py\nkeyword tables] --> classifier[classifier.py\ncategory + P hard]
+    classifier --> analyzer[analyzer.py\nrules + classifier]
+    models --> analyzer
+    registry --> router[router.py\nAdaptiveRouter]
+    validator --> router
     analyzer --> router
     registry --> validator[validator.py\nconfidence + escalation]
     models --> context[context.py\nContext Firewall]
-    models --> policy[policy.py\ndeny / require-approval]
+    tools --> policy[policy.py\ndeny / require-approval]
     models --> tracing[tracing.py\nSQLite or Postgres trace store]
     router --> pipeline[pipeline.py\nthe core loop]
     tools --> pipeline
@@ -72,7 +74,7 @@ flowchart BT
     policy --> pipeline
     tracing --> pipeline
     tracing --> evaluation[evaluation.py\nfull metric set, baselines]
-    pipeline --> api[api.py\nFastAPI: auth, rate limit, /execute]
+    pipeline --> api[api.py\nFastAPI: auth, rate limit, budget, /execute]
     auth[auth.py\nper-caller identity] --> api
     frontier_llm -->|validate_frontier_auth| api
     pipeline --> alr_cli[alr_cli.py]
@@ -84,29 +86,36 @@ flowchart BT
 `Pipeline.run()` / `run_async()` — section 41's loop, wired together in
 `alr/pipeline.py`:
 
-1. **Analyze** (`analyzer.py`) — keyword/heuristic classification into a
-   category + complexity score (0–1). A Tier-0 pattern match short-circuits
-   everything else.
-2. **Route** (`router.py`) — the rule-based Adaptive Routing Engine picks
-   tool / local / frontier per the flowchart above.
+1. **Analyze** (`analyzer.py`) — keyword rules pick the category when they
+   are sure, otherwise the trained classifier does. The classifier also
+   predicts whether the task is too hard for the local model. A Tier-0
+   pattern match short-circuits everything else.
+2. **Route** (`router.py`) — picks tool / local / frontier per the flowchart
+   above.
 3. **Check policy** (`policy.py`) — high-risk patterns (`git push`,
    `drop table`, secrets access, ...) get denied or require an
-   `approval_callback` before anything runs. Enforced *inside* the
+   `approval_callback` before anything runs. Questions *about* them
+   ("Explain what git push does") are allowed, since models only return
+   text. The HTTP API also denies the workspace tools by default. Enforced *inside* the
    pipeline, so `/execute` can't bypass it.
 4. **Execute** (`tools.py` / `local_llm.py` / `frontier_llm.py`) — the
-   actual tool call, Ollama request, or Claude call. Frontier prompts
-   pass through the **Context Firewall** (`context.py`) first if raw
-   evidence was attached, compressing it before it's ever billed.
+   actual tool call, Ollama request, or Claude call. Attached text
+   reaches Claude through the **Context Firewall** (`context.py`), which
+   shortens long logs and sends everything else in full. Async requests
+   share one time limit across tiers and retries
+   (`ALR_REQUEST_TIMEOUT_S`).
 5. **Validate + escalate** (`validator.py`) — a successful local result
    gets a blended confidence score (registry prior + the model's own
    self-report + hedge-language detection). Below threshold, the *same
-   task* is silently re-routed to frontier — this re-run, not the
-   original routing decision, is what ends up in the trace.
+   task* is re-run on frontier. The trace keeps the original route and
+   model, marks it `escalated`, and stores the re-run's cost and outcome.
+   An unreachable local model escalates the same way.
 6. **Compute savings** (`pipeline.py::_compute_savings`) — what the
    frontier model would have cost for this same response vs. what was
    actually spent.
 7. **Trace** (`tracing.py`) — every field above, plus the resolved
-   caller identity, persisted as one row.
+   caller identity, persisted as one row. Best effort: if the store is down,
+   the answer is still returned.
 
 ## Where state lives
 
@@ -115,6 +124,7 @@ flowchart BT
 | Trace store (every task/cost/savings/caller record) | SQLite file (`alr_traces.db`) | Postgres via `DATABASE_URL` — a free Neon tier works with no code change (see README "Cloud trace store") |
 | Rate limiter | In-memory token bucket | Redis via `REDIS_URL`, shared across replicas |
 | Model registry + capability priors | `alr/config/models.yaml` | Same file, or point at a different path |
+| Classifier weights | `alr/config/router_model.json` | Retrain with `training/train_router.py` |
 | Frontier auth | Your `claude login` session | `CLAUDE_CODE_OAUTH_TOKEN` (headless, subscription) or `ANTHROPIC_API_KEY` (headless, API) |
 
 Nothing here is a hosted service the repo depends on — every piece of
@@ -126,7 +136,7 @@ The same `Pipeline` sits behind all three — none of them are separate
 implementations:
 
 - **HTTP API** (`api.py`) — `POST /execute`, `GET /metrics`, auth via
-  labeled `ALR_API_KEYS`, refuses to start without valid frontier auth.
+  labeled `ALR_API_KEYS`, refuses to start without keys and frontier auth.
 - **CLI** (`alr_cli.py`, wrapped by `bin/alr`) — one task in, one result
   out, from a terminal.
 - **MCP tool** (`alr_mcp_server.py`) — lets an interactive Claude session
@@ -136,9 +146,9 @@ implementations:
 
 ## Extension points
 
-- **Router** (`router.py`) — Strategy A (rule-based) today; the doc's
-  own roadmap describes Strategy B (learned classifier) once there's
-  real trace data to train on. Nothing downstream depends on how routing
+- **Routing** (`classifier.py`, `router.py`) — the classifier is trained on
+  synthetic labels today; `training/label_outcomes.py` collects real ones.
+  Nothing downstream depends on how routing
   decisions are made, only on the `RouteDecision` shape.
 - **Frontier connector** (`frontier_llm.py`) — add a sibling module
   (e.g. `openai_llm.py`) and register it via the registry's `provider`
