@@ -22,12 +22,16 @@ this" path.
 
 ---
 
-## 1. Get the codec
+## 1. Get the code
 
 ```bash
-git clone <this-repo-url>
+git clone https://github.com/manojanuragi/adaptive-llm-router.git
 cd adaptive-llm-router
+python3 -m venv .venv && source .venv/bin/activate
 ```
+
+On a Mac, don't put it in `~/Documents` or `~/Desktop` if iCloud syncs them:
+iCloud can offload the `.venv` files, and everything then runs very slowly.
 
 ## 2. Zero-dependency taste test (no execution, just routing decisions)
 
@@ -43,11 +47,11 @@ else installed.
 ## 3. Run the test suite
 
 ```bash
+pip install -r requirements.txt
 python3 -m unittest discover -s tests -v
 ```
 
-All core tests run on stdlib + PyYAML only — no network, no credentials,
-no Docker required. A handful of autoscaling-specific tests auto-skip if
+No network, credentials or Docker required. Three tests auto-skip if
 Redis/Postgres aren't reachable (see README "Testing the autoscaling
 path" if you want to run those too).
 
@@ -68,11 +72,13 @@ treat a password.
 
 Pick A if you're just trying this out locally. Pick B or C only once
 you're deploying somewhere headless (Docker, a server, GitHub Actions).
+Use C for anything that serves other people: Pro/Max logins are meant for
+individual use.
 
 ## 5. (Optional) Set up a local model for Tier 1
 
-Skip this if you're fine with every non-trivial task escalating straight
-to the frontier tier.
+Skip this if you're fine with every non-trivial task going to the (paid)
+frontier tier.
 
 ```bash
 # install Ollama: https://ollama.com
@@ -81,9 +87,8 @@ ollama pull llama3.2:3b     # or any model you prefer
 # models.local-coder.model_name to match
 ```
 
-Without Ollama running, local-tier calls fail closed (not crash) and the
-pipeline reports `success=False` with the reason in the output — that's
-expected, not a bug, if you skipped this step.
+Without Ollama running, local-tier tasks fail over to the frontier model.
+Tasks marked `privacy=restricted` never do; they return `success=False`.
 
 ## 6. Run the full pipeline with real execution
 
@@ -106,8 +111,8 @@ python3 alr_cli.py "git status"
 python3 alr_cli.py "Summarize this incident: connection pool exhausted under load"
 echo "some task text" | python3 alr_cli.py
 
-# Attach a file as evidence — compressed through the Context Firewall
-# before it ever reaches a frontier call:
+# Attach a file (sent in full; only long logs are shortened before a
+# frontier call):
 python3 alr_cli.py "Summarize the errors in this log" --context-file server.log
 
 # Flag risk/privacy like any other TaskEnvelope:
@@ -128,18 +133,23 @@ in the cloud rather than a local SQLite file.
 ```bash
 pip install -r requirements.txt
 
-# Required for any real deployment — comma-separated keys, optionally
-# labeled key:identity for per-caller usage tracking (see step 9):
-export ALR_API_KEYS="your-key-here"
+# Required — comma-separated keys, optionally labeled key:identity for
+# per-caller usage tracking (see step 10):
+export ALR_API_KEYS="$(openssl rand -hex 32)"
 
-ALR_ALLOW_NO_AUTH=1 uvicorn alr.api:app --reload
+# Optional: let API callers use the git/grep/ls/test tools on this folder
+export ALR_API_WORKSPACE_TOOLS=1
+
+uvicorn alr.api:app --reload
 ```
 
-**The app will refuse to start** if it has a cloud-capable model
+To skip auth on your own machine, leave `ALR_API_KEYS` unset and set
+`ALR_ALLOW_NO_AUTH=1`.
+
+**The app will refuse to start** without API keys, or if it has a cloud-capable model
 registered (the default config always does) but no usable Claude
-credential from step 4 — that's intentional (see README "What changed to
-add per-caller usage tracking and startup auth enforcement"), not a bug.
-Fix step 4 if you see this.
+credential from step 4. That's intentional; the error says which one is
+missing.
 
 ## 9. Use the API
 
@@ -187,7 +197,7 @@ without any code change:
    ```bash
    export DATABASE_URL="postgresql://...your-neon-connection-string..."
    ```
-3. Run the app as usual — `psycopg[binary]` is already in
+3. Run the app as usual — `psycopg` is already in
    `requirements.txt`. Verify it actually switched backends:
    ```bash
    python3 -c "from alr.tracing import build_trace_store; print(type(build_trace_store()).__name__)"
@@ -198,14 +208,26 @@ without any code change:
 
 ```bash
 cp .env.example .env
-# edit .env: set ALR_API_KEYS, and (since this Dockerfile has no `claude`
-# CLI installed) ALR_FRONTIER_TRANSPORT=api + ANTHROPIC_API_KEY
+# edit .env: set ALR_API_KEYS (openssl rand -hex 32) and ANTHROPIC_API_KEY
 
-docker compose up --build
+docker compose up -d --build
+docker compose exec ollama ollama pull llama3.2:3b   # once
 
 curl localhost:8000/health
 curl localhost:8000/ready
 ```
+
+The port is reachable from this machine only. To go public, point a domain
+at the server and add HTTPS:
+
+```bash
+ALR_DOMAIN=alr.example.com docker compose \
+  -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+```
+
+Each caller can spend up to `ALR_DAILY_BUDGET_USD` (default 5) per day. Set
+your real prices in `alr/config/models.yaml` so the cap is accurate, and a
+spending limit in your Anthropic account as a backstop.
 
 See README "Deploying it" and "Autoscaling" for multi-replica setup
 (Postgres + Redis shared across replicas) and Kubernetes manifests.
@@ -213,7 +235,8 @@ See README "Deploying it" and "Autoscaling" for multi-replica setup
 ## 13. (Optional) Enable the scheduled savings benchmark
 
 Runs a tiny fixed task set every 6 hours and commits the cost/token
-savings numbers to `benchmarks/history/` in this repo.
+savings numbers to `benchmarks/history/` in this repo. That is about 4 Claude
+calls a day; change the `cron` line in the workflow to run it less often.
 
 1. Push this repo (including `.github/workflows/benchmark.yml`) to
    GitHub — a workflow that only exists locally doesn't run.
@@ -229,17 +252,53 @@ If the final `git push` step in that workflow fails with a permissions
 error, check Settings → Actions → General → **Workflow permissions** is
 set to "Read and write permissions."
 
+## 14. (Optional) Use ALR as a tool inside Claude
+
+With the `.venv` from step 1 and `requirements.txt` installed, open this
+project in Claude Code and approve the `alr` server from `.mcp.json`. Claude
+can then hand single, self-contained sub-tasks to the router. It can't route
+a whole Claude session: ALR answers one prompt at a time, without tools.
+
+To use it from other projects:
+
+```bash
+claude mcp add alr -- "$PWD/.venv/bin/python" "$PWD/alr_mcp_server.py"
+```
+
+## 15. (Optional) Train the router on real results
+
+With Ollama running and step 4 done:
+
+```bash
+python3 training/label_outcomes.py --limit 10   # 10 Claude calls
+python3 training/label_outcomes.py              # the rest of the 312
+python3 training/label_outcomes.py --report
+
+pip install scikit-learn
+python3 training/train_router.py                # evaluates, then updates the model
+```
+
+Each result is saved to `training/data/outcomes.jsonl` as it is graded, so
+you can stop and rerun the same command to continue. After 4 failures in a
+row (usually a Claude usage limit or an expired login) the script stops by
+itself. The full run can take hours on a laptop; on a Mac, start it with
+`caffeinate -i` to prevent idle sleep. Wait for a few hundred labels before retraining.
+
 ---
 
 ## Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
+| App refuses to start: "ALR_API_KEYS is not set" or "placeholder key" | Set real keys (step 8), or `ALR_ALLOW_NO_AUTH=1` on your own machine. |
+| "tool 'git_status' is disabled by policy" | Workspace tools are off over HTTP. Set `ALR_API_WORKSPACE_TOOLS=1` if every key holder may read that folder. |
+| `unknown option '--restricted'` | The `claude` CLI is too old. Update it (needs Node 22 or later). |
+| 429 "Daily budget reached" | The caller hit `ALR_DAILY_BUDGET_USD`; it resets at 00:00 UTC. |
 | App refuses to start with "No frontier auth configured" | Finish step 4 — no Claude credential is usable for the resolved transport. |
-| Local-tier tasks return `success=False`, "Could not reach local LLM" | Ollama isn't running, or you skipped step 5 — this is a graceful failure, not a crash. |
+| Everything goes to Claude with "local model unavailable" | Ollama isn't running, the model isn't pulled, or `OLLAMA_URL` is wrong. |
 | `claude CLI reported an error (HTTP 401): ... OAuth access token is invalid` / `Invalid bearer token` | The `CLAUDE_CODE_OAUTH_TOKEN` is wrong, stale, or corrupted in transit (check for an embedded newline/whitespace from copy-paste — `[[ "$CLAUDE_CODE_OAUTH_TOKEN" == *[[:space:]]* ]] && echo "has whitespace"`). Mint a fresh one with `claude setup-token`. |
 | `/execute` always returns `caller_id: "anonymous"` | `ALR_API_KEYS` isn't set, or the key you're sending doesn't match one you configured. |
-| Scheduled benchmark workflow doesn't appear under the Actions tab | It exists locally but hasn't been pushed to GitHub yet — see step 12.1. |
+| Scheduled benchmark workflow doesn't appear under the Actions tab | It exists locally but hasn't been pushed to GitHub yet — see step 13.1. |
 
 ## Where to go next
 

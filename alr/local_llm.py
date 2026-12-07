@@ -52,8 +52,8 @@ def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 45.0) -> Loc
         raise LocalLLMUnavailable(f"Model spec '{spec.name}' has no endpoint configured")
 
     system_suffix = (
-        "\n\nEnd your response with a line exactly like: "
-        "CONFIDENCE: 0.NN (your self-estimated confidence 0-1)."
+        "\n\nAfter your answer, add one last line with the word CONFIDENCE:, followed "
+        "by a number from 0 to 1 saying how confident you are that the answer is correct."
     )
     url = f"{spec.endpoint.rstrip('/')}/api/generate"
     body = json.dumps({
@@ -90,11 +90,14 @@ def call_local_llm(spec: ModelSpec, prompt: str, timeout_s: float = 45.0) -> Loc
     )
 
 
-_CONFIDENCE_RE = re.compile(r"\**CONFIDENCE\**:?\**\s*:?\s*([01](?:\.\d+)?)")
+_CONFIDENCE_RE = re.compile(r"\**CONFIDENCE\**:?\**\s*:?\s*([01](?:\.\d+)?)(?![\w.]*\w)")
+# A copied placeholder ("CONFIDENCE: 0.NN") is not a number: drop it from the
+# answer, but don't read it as zero confidence.
+_PLACEHOLDER_RE = re.compile(r"\**CONFIDENCE\**:?\**\s*:?\s*[01]\.[NX]+\b\.?")
 
 
 def strip_confidence_line(text: str) -> str:
-    return _CONFIDENCE_RE.sub("", text).rstrip()
+    return _PLACEHOLDER_RE.sub("", _CONFIDENCE_RE.sub("", text)).rstrip()
 
 
 def _extract_confidence(text: str) -> Optional[float]:

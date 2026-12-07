@@ -1,7 +1,9 @@
-# Adaptive LLM Router (ALR) — Phase 1 MVP
+# Adaptive LLM Router (ALR)
 
-A working implementation of the Phase-1 MVP from the design doc (section 28):
-a rule-based router that sends each task to the cheapest tier that can
+**Status: ready for a small pilot with trusted users, not a public launch.**
+See "How reliable is the routing?" for what is and isn't proven.
+
+A router (keyword rules plus a small trained classifier) that sends each task to the cheapest tier that can
 handle it — **deterministic tool → local LLM → frontier LLM (Claude)** —
 with confidence-based escalation, a context firewall, trace logging, a
 full evaluation-metrics framework (sections 16–18), and horizontal
@@ -11,18 +13,18 @@ autoscaling support.
 
 | Component | Status |
 |---|---|
-| Task Analyzer (weighted rule-based classification, Stage 2) | ✅ real, tested — word-boundary weighted rules, classification confidence, explainable complexity modifiers, guarded Tier-0 matching; see "Stage 2" below |
+| Task Analyzer (keyword rules + learned classifier) | ✅ real, tested — word-boundary weighted rules, classification confidence, explainable complexity modifiers, guarded Tier-0 matching; see "Stage 2" below |
 | Model Registry (YAML-backed) | ✅ real, tested |
-| Rule-based Router (Strategy A) | ✅ real, tested |
-| Tier 0 deterministic tools (git, grep, json/csv parse, tests) | ✅ real, tested, path-sandboxed |
-| Tier 1 local LLM connector (Ollama) | ✅ real code, sync + async, retry/circuit-breaker; needs Ollama running to execute |
+| Router | ✅ real, tested — skips the local model when a task looks too hard, doesn't fit its context window, or could never pass validation |
+| Tier 0 deterministic tools (git, grep, json/csv parse, tests) | ✅ real, tested, path-sandboxed; git/grep/ls/tests are off over HTTP unless `ALR_API_WORKSPACE_TOOLS=1` |
+| Tier 1 local LLM connector (Ollama) | ✅ real code, sync + async, retry/circuit-breaker; tried live with `llama3.2:3b` |
 | Tier 2 frontier LLM connector (Claude) | ✅ real code, sync + async, retry/circuit-breaker; **two selectable transports** — shell out to the `claude` CLI, billed against your Claude Pro/Max subscription (interactive `claude login`, or headless via `CLAUDE_CODE_OAUTH_TOKEN`), or call the raw Anthropic Messages API directly (optional, `ANTHROPIC_API_KEY`) — see "Two ways to run Tier 2" below |
 | Token/cost savings tracking (per response + rolled up) | ✅ real, tested — `Pipeline._compute_savings()`; see "Token & cost savings tracking" below |
 | Scheduled savings benchmark, committed to git every 6h | ✅ real — `.github/workflows/benchmark.yml` + `benchmarks/record_savings.py`; see "Scheduled savings benchmark" below |
 | Confidence/escalation logic | ✅ real, tested — Stage-2 validator (hard-failure checks, per-category thresholds, optional self-consistency voting, local-outage failover); still heuristic, see "Honest limitations" |
-| Context firewall (compression + progressive disclosure) | ✅ real, tested, wired into frontier calls when `payload["context_text"]` is set |
+| Context firewall | ✅ real, tested — sends `payload["context_text"]` to the frontier model in full, shortening only long logs |
 | Policy engine (section 21) | ✅ real, tested — deny/require-approval on high-risk patterns, enforced inside the pipeline |
-| Auth (API keys) | ✅ real, tested |
+| Auth (API keys) + daily budget per caller | ✅ real, tested — the API refuses to start without real keys |
 | Rate limiting | ✅ real, tested — **Redis-backed and verified across independently running containers** when `REDIS_URL` is set; falls back to in-memory (single-process) otherwise |
 | Retry + circuit breaker | ✅ real, tested |
 | Trace store + rollup metrics | ✅ real, tested — **Postgres backend verified against a live `postgres:16-alpine` instance**, including a concurrent-startup race that was found and fixed (see Autoscaling section); SQLite remains the single-replica default |
@@ -34,15 +36,10 @@ autoscaling support.
 | Model competition, router memory, dynamic model marketplace | ❌ not built — "Advanced Features" in the doc, intentionally deferred |
 | Approval-workflow UI (Slack/queue/human-in-the-loop) | ❌ not built — `PolicyEngine.approval_callback` is a hook for you to wire up |
 
-177 tests pass. All but 9 use only the Python standard library + PyYAML
-(no network, no API keys, no local model server, no Docker required) —
-that count includes `test_frontier_transport.py` (CLI/API dispatch, with
-`urllib` mocked), `test_savings.py` (token/cost savings tracking) and
-`test_stage2.py` (Stage-2 classification/validation/failover). 9
-more exercise the Redis/Postgres-backed autoscaling path against real
-containers and auto-skip if those aren't reachable (see "Testing the
-autoscaling path" below). Run them yourself:
-`python3 -m unittest discover -s tests -v`.
+180 tests, run with `python3 -m unittest discover -s tests -v`. They need
+`pip install -r requirements.txt` but no network, API keys or model server.
+Three use real Redis/Postgres and skip themselves when those aren't reachable
+(see "Testing the autoscaling path" below); CI runs all of them.
 
 ## How reliable is the routing?
 
@@ -60,6 +57,21 @@ used to train the model or pick its cutoffs):
 The router now errs toward quality: few hard tasks reach the small local
 model, at the cost of paying for some that it could have handled. Limits:
 
+- **A first live trial disagreed with it.** Ten random tasks went to
+  `llama3.2:3b`, with Claude grading the answers; nine were scored:
+
+  | Local answer | Tasks | What the router does with them |
+  |---|---|---|
+  | Good enough (score 7+) | 6 | Sends 5 to Claude, so pays needlessly |
+  | Not good enough | 3 | Sends 1 to Claude, tries 2 locally; validation catches 1 of those |
+
+  That is far too few tasks to conclude much, but it suggests difficulty
+  labels are a poor stand-in for what the local model can really do. All three
+  debugging answers were good, for example, and the guessed scores in
+  `models.yaml` never let debugging stay local.
+- **Labelling all 312 tasks with real outcomes began on 2026-12-07.** The
+  shipped classifier does not use those labels yet. It will be replaced only
+  if a retrained one does better on held-out tasks.
 - The tasks are synthetic and "hard" is the author's label, not a measured
   outcome. Run `training/label_outcomes.py` (one Claude call per task), then
   `training/train_router.py`, to train on judged local-model answers.
@@ -110,10 +122,11 @@ model, at the cost of paying for some that it could have handled. Limits:
   instead of returning an error (never for `privacy=restricted`).
 - Escalation goes to the best frontier model for the category, not
   whichever cloud model happens to be listed first.
-- The local model now receives `payload["context_text"]` (capped at 6k
-  words, head and tail). Before this, "summarize these logs" reached the
+- The local model now receives `payload["context_text"]`. Input too big for
+  its `context_window` (`models.yaml`) goes to the frontier model instead;
+  for `privacy=restricted` the middle is cut and marked. Before this, "summarize these logs" reached the
   local model without the logs.
-- The `CONFIDENCE: 0.NN` line is stripped from local output.
+- The model's `CONFIDENCE:` line is stripped from local output.
 - `ExecutionResult.validation_reasons` (also in `POST /execute`) explains
   why a result stayed local or escalated.
 - Sync and async paths share one validate→escalate implementation.
@@ -147,13 +160,13 @@ curl localhost:8000/metrics/full   # full evaluation metric set (sections 16-18)
 
 ```bash
 # install Ollama: https://ollama.com
-ollama pull qwen2.5-coder:32b     # or any model you prefer
-# edit alr/config/models.yaml -> models.local-coder.model_name to match
+ollama pull llama3.2:3b     # the default; runs on 8 GB of RAM
+# for another model, set models.local-coder.model_name in alr/config/models.yaml
 ```
 
-Without Ollama running, Tier-1 calls fail closed (`LocalLLMUnavailable`)
-and the pipeline returns `success=False` with the error message rather
-than crashing — check `result.output` in that case.
+Without Ollama running, local-tier tasks fail over to the frontier model,
+**which costs money**. Tasks marked `privacy=restricted` never do: they
+return `success=False` with the reason in `result.output`.
 
 ## Two ways to run Tier 2: Claude CLI (your subscription) vs. the raw Anthropic API
 
@@ -177,8 +190,13 @@ subscription instead of raw API usage:
 Shells out to the `claude` CLI (Claude Code) in non-interactive print mode:
 
 ```
-claude -p "<task text>" --output-format json --model claude-sonnet-5 --restricted
+claude -p --output-format json --model claude-sonnet-5 --restricted   # task text on stdin
 ```
+
+The task goes over stdin, never as an argument, so a task starting with `--`
+can't be read as a CLI option. The command runs in an empty temporary
+directory so it doesn't load this project's `CLAUDE.md` or `.mcp.json`.
+`--restricted` needs a recent Claude Code (2.1.337 works), which needs Node 22.
 
 `--restricted` disables Claude Code's own Bash/file tools so each call is
 a plain single-turn completion, not an agent run. The CLI's JSON output
@@ -239,8 +257,10 @@ python3 pipeline_demo.py   # or uvicorn alr.api:app, etc.
 
 The Messages API doesn't return a billed-dollars figure the way the
 Claude CLI's JSON output does, so cost always falls back to the
-registry's `cost_per_1k_tokens` estimate for this transport (`cost_usd`
-is always `None` from `_call_frontier_llm_api`).
+registry's rates for this transport (`cost_usd` is always `None` from
+`_call_frontier_llm_api`). The shipped `cost_per_1k_tokens` is a placeholder:
+set `input_cost_per_1k` and `output_cost_per_1k` in `models.yaml` to your real
+prices, or cost figures and `ALR_DAILY_BUDGET_USD` will be off.
 
 You can also pin the transport per model regardless of the env var by
 adding `transport: api` (or `cli`) under that model's entry in
@@ -254,13 +274,16 @@ alr/
   registry.py     Loads config/models.yaml — never hard-code model names elsewhere
   config/
     models.yaml   Model registry + capability-matrix priors + escalation thresholds
-  analyzer.py     Task Analyzer — keyword/heuristic classification (section 8)
+    router_model.json  Trained classifier weights (written by training/train_router.py)
+  rules.py        Keyword tables shared by the analyzer and classifier
+  classifier.py   Learned task classifier — category + P(hard), pure Python
+  analyzer.py     Task Analyzer — combines rules and classifier (section 8)
   tools.py        Tier 0 — deterministic tools: git, grep, test runner, parsers (path-sandboxed)
   local_llm.py    Tier 1 — Ollama connector, sync + async (stdlib urllib, no SDK dependency)
   frontier_llm.py Tier 2 — dual transport: Claude CLI (subprocess) or raw Anthropic API (urllib), sync + async; see "Two ways to run Tier 2"
-  router.py       Rule-based Adaptive Routing Engine (Strategy A, section 9)
+  router.py       Adaptive Routing Engine — picks tool / local / frontier (section 9)
   validator.py    Confidence scoring + escalation decision (section 10)
-  context.py      Context firewall + progressive disclosure (sections 12, 23)
+  context.py      Context firewall — full text, except long logs (sections 12, 23)
   policy.py       Policy engine — deny/require-approval on high-risk operations (section 21)
   auth.py         API key verification
   rate_limit.py   Token-bucket rate limiter — in-memory (single-process) or Redis-backed (shared across replicas)
@@ -278,6 +301,13 @@ tests/
   test_scaling_infra.py         Registry/token-count regressions + live Redis/Postgres autoscaling tests (auto-skip if unreachable)
   test_frontier_transport.py    CLI/API transport dispatch + raw Anthropic API connector (mocked urllib)
   test_savings.py                Pipeline._compute_savings — token/cost savings tracking
+  test_stage2.py                 Classification, validation and failover
+  test_api.py, test_cli.py       HTTP API and command line, end to end
+  test_hardening.py              Regression tests for the production-hardening fixes
+training/
+  build_dataset.py, seed_tasks.py  The 312 synthetic tasks in data/tasks.jsonl
+  label_outcomes.py              Runs tasks on the local model and has Claude grade the answers
+  train_router.py                Trains and evaluates the classifier (needs scikit-learn)
 demo.py               Zero-dependency routing-decisions-only demo
 pipeline_demo.py      Full pipeline demo with real execution
 benchmarks/
@@ -286,16 +316,17 @@ benchmarks/
   history/                      Committed savings track record: savings_history.jsonl (raw) + SUMMARY.md (table)
 Dockerfile            Non-root, healthcheck, workspace-sandboxed
 docker-compose.yml    App (N replicas) + nginx load balancer + Postgres + Redis + Ollama — scale-ready by default
+docker-compose.tls.yml  Optional public HTTPS (Caddy)
+requirements-api.lock Pinned dependencies for the Docker image
 nginx.conf            Round-robin load balancer config for docker-compose --scale
 k8s/                  Kubernetes manifests: Deployment, Service, HPA, ConfigMap, PDB, demo Postgres/Redis
-.github/workflows/ci.yml         Test suite + Docker build on every push
+.github/workflows/ci.yml         Test suite + Docker stack smoke test on every push
 .github/workflows/benchmark.yml  Scheduled savings benchmark, every 6h — see "Scheduled savings benchmark"
 ```
 
 Each module only depends on the ones below it in this list (tools/connectors
-→ router → pipeline → api), so you can swap any single piece — e.g. replace
-`router.py`'s rule-based Strategy A with a learned classifier (Strategy B
-from the doc) — without touching anything else.
+→ router → pipeline → api), so you can swap any single piece without
+touching the rest.
 
 ## How routing actually works right now
 
@@ -305,9 +336,10 @@ from the doc) — without touching anything else.
    possible."
 2. **Privacy is a hard constraint.** `privacy=restricted` never reaches a
    cloud model, regardless of complexity (section 20).
-3. **High complexity or high risk skips straight to frontier.** No point
-   paying the local-model round trip if it's very likely to be escalated
-   anyway.
+3. **These go straight to frontier:** high risk or rule-based complexity of
+   0.80 or more; tasks the classifier predicts are too hard; input too big
+   for the local model's context window; and categories where the local
+   model could never reach the confidence threshold.
 4. **Everything else defaults to local-first,** then gets validated after
    execution.
 5. **Escalation:** the local model is prompted to self-report a confidence
@@ -497,6 +529,7 @@ as the rest of this MVP's economics, see Honest limitations below):**
 2. Runs `benchmarks/record_savings.py` — a small, fixed task set (one
    free Tier-0 tool task, one task engineered to route straight to the
    frontier tier) through the real `Pipeline`.
+   If any task fails, the job fails and nothing is recorded.
 3. Appends the run's per-task and aggregate savings numbers as one JSON
    line to `benchmarks/history/savings_history.jsonl`, and one row to the
    human-readable `benchmarks/history/SUMMARY.md` table.
@@ -510,7 +543,7 @@ as the rest of this MVP's economics, see Honest limitations below):**
   installed and logged in. It prints a long-lived token — add it as the
   `CLAUDE_CODE_OAUTH_TOKEN` repository secret (Settings → Secrets and
   variables → Actions). The workflow installs the CLI itself
-  (`npm install -g @anthropic-ai/claude-code`) and this token
+  (a pinned `@anthropic-ai/claude-code`, on Node 22) and this token
   authenticates it headlessly, billed the same as your normal Claude Code
   usage.
 - **Optional alternative — raw API billing:** add an `ANTHROPIC_API_KEY`
@@ -520,6 +553,11 @@ as the rest of this MVP's economics, see Honest limitations below):**
 Neither secret is required for the rest of the app to work — this is only
 for the scheduled workflow. It fails loudly with a clear error if neither
 is configured, rather than silently no-opping.
+
+**History note:** 251 rows recorded from 2026-09-12 to 2026-12-06 show $0.00
+because the frontier task failed every time (the installed CLI rejected
+`--restricted`) while the job still passed. They are not measurements. The
+task set also has no local-model task, so it can't show routing savings.
 
 **Cost note:** this calls Claude 4 times a day, forever, for as long as
 the workflow is enabled — against your subscription's usage limits if
@@ -597,7 +635,7 @@ recurring usage.
 | No structured logging | `alr/logging_config.py` — JSON lines to stdout, `trace_id` attached where available |
 | No Dockerfile | `Dockerfile` — non-root user, healthcheck, multi-stage-ready |
 | No health/readiness split | `/health` (liveness) vs `/ready` (actually checks the trace store) |
-| No CI | `.github/workflows/ci.yml` — runs the full test suite + a Docker build on every push |
+| No CI | `.github/workflows/ci.yml` — runs the full test suite and starts the Docker stack on every push |
 | No graceful startup/shutdown | FastAPI `lifespan` context in `api.py` |
 
 At the time of this section, 87 tests (48 from the original core/pipeline/deployment-readiness
@@ -692,6 +730,16 @@ curl -X POST localhost:8000/execute \
 | `ALR_RATE_LIMIT_REFILL_PER_S` | `1.0` | Steady-state requests/sec per API key. |
 | `REDIS_URL` | unset (in-memory limiter) | Redis DSN — switches `build_rate_limiter()` to `RedisRateLimiter` so rate limits are shared across replicas. Falls back to in-memory (with a startup warning) if unset or unreachable. |
 
+### Upgrading from an earlier version
+
+- `ALR_API_KEYS` is required; use `ALR_ALLOW_NO_AUTH=1` for local development.
+- git/grep/ls/test tools are denied over HTTP unless `ALR_API_WORKSPACE_TOOLS=1`.
+- Docker Compose binds to localhost, always uses the Anthropic API, and no
+  longer mounts your repo or publishes Ollama's port.
+- `quality_target` is gone, and `latency_budget_ms` is now enforced (it was
+  ignored before).
+- Requests with a chunked body get a 411; send `Content-Length`.
+
 ## Autoscaling
 
 The API tier (`alr/api.py`) is stateless by design — every piece of
@@ -776,7 +824,9 @@ stabilization to avoid flapping), `configmap.yaml` (the model registry,
 editable without a rebuild), `secret.example.yaml` (copy and fill in real
 values — never apply the example as-is), and `postgres.yaml`/`redis.yaml`
 (single-instance demo backends — point at managed Postgres/Redis instead
-for real production use).
+for real production use). There is no Ollama manifest: run your own and set
+`OLLAMA_URL` in `deployment.yaml`, or local-tier tasks will fail over to the
+paid frontier model.
 
 ```bash
 kubectl apply -f k8s/configmap.yaml -f k8s/secret.yaml  
@@ -790,20 +840,16 @@ commented block at the bottom of `hpa.yaml` shows how to scale on an
 app-level metric (e.g. requests-in-flight) via the Prometheus Adapter or
 KEDA instead, using `GET /metrics/full` as the data source.
 
-## Suggested next steps (mapped to the doc's own roadmap, section 40)
+## Suggested next steps
 
-1. Point the local connector at a real Ollama instance and run
-   `pipeline_demo.py` against real tasks from your own repo.
-2. Build and run the Docker image yourself and confirm the healthcheck,
-   auth, and rate limiting behave as expected against real traffic —
-   these are written and unit-tested but not integration-tested against
-   a live container in this environment.
-3. Once you have a few hundred traces in `alr_traces.db`, inspect
-   `escalation_rate` and `task_success_rate` from `/metrics` — that's your
-   false-local rate proxy (section 18).
-4. Replace the capability-matrix priors in `models.yaml` with numbers
-   derived from those traces.
-5. Wire `PolicyEngine.approval_callback` to a real approval workflow
-   before enabling any high-risk task categories in production.
-6. Only then consider Strategy B (learned classifier) — the doc explicitly
-   warns against building this before you have real routing data.
+1. Label the dataset with real outcomes: `python3 training/label_outcomes.py`
+   (one Claude call per task; resumable, and `--limit N` takes a mixed sample).
+2. Retrain on them (`pip install scikit-learn`, then
+   `python3 training/train_router.py`) and replace the capability-matrix
+   numbers in `models.yaml` with the measured pass rates.
+3. If the local model rarely passes, try a bigger one, or a cheap cloud model
+   as the middle tier, before investing in more infrastructure.
+4. Run a pilot on one server with Docker Compose, and watch `escalation_rate`
+   and `task_success_rate` in `/metrics`.
+5. Wire `PolicyEngine.approval_callback` to a real approval workflow before
+   enabling any high-risk task categories.
