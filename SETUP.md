@@ -236,9 +236,8 @@ See README "Deploying it" and "Autoscaling" for multi-replica setup
 
 ## 13. (Optional) Enable the scheduled savings benchmark
 
-Runs a tiny fixed task set every 6 hours and commits the cost/token
-savings numbers to `benchmarks/history/` in this repo. That is about 4 Claude
-calls a day; change the `cron` line in the workflow to run it less often.
+Runs 2 or 3 new tasks each day and commits the routes, correct answers and
+costs to `benchmarks/history/`. That is about 2 to 5 Claude calls a day.
 
 1. Push this repo (including `.github/workflows/benchmark.yml`) to
    GitHub — a workflow that only exists locally doesn't run.
@@ -307,5 +306,5 @@ itself. The full run can take hours on a laptop; on a Mac, start it with
 - [README.md](README.md) — full technical reference: how routing
   decisions are made, every evaluation metric's precise definition,
   honest limitations, and the Kubernetes/autoscaling path.
-- `benchmarks/compare_direct_vs_router.py` — a reproducible cost +
+- `benchmarks/record_savings.py --all` — a reproducible cost +
   accuracy comparison: calling Claude directly vs. routing through ALR.
