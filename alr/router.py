@@ -7,7 +7,7 @@ only depends on RouteDecision.
 """
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .models import Privacy, RouteDecision, RouteTier, TaskEnvelope, TaskFeatures
 from .registry import ModelRegistry, ModelSpec
@@ -42,10 +42,19 @@ class AdaptiveRouter:
             decision.reason.extend(features.signals)
         return decision
 
-    def escalation_target(self, category: str):
-        """Best cloud model for this category, or None if none registered."""
-        cloud_models = self.registry.cloud_capable_models()
-        return self._best_model(cloud_models, category) if cloud_models else None
+    def escalation_target(self, category: str, after: RouteTier = RouteTier.LOCAL) -> Optional[Tuple[RouteTier, ModelSpec]]:
+        """Next step up from `after`: the cheap cloud model if it is good
+        enough for this category, else the frontier model. None at the top."""
+        if after == RouteTier.LOCAL:
+            cheap = self.registry.cheap_models()
+            if cheap:
+                best = self._best_model(cheap, category)
+                if self.registry.expected_quality(best.name, category) >= self.registry.threshold_for(category):
+                    return RouteTier.CHEAP, best
+        frontier = self.registry.frontier_models()
+        if after == RouteTier.FRONTIER or not frontier:
+            return None
+        return RouteTier.FRONTIER, self._best_model(frontier, category)
 
     def _route(self, envelope: TaskEnvelope, features: TaskFeatures) -> RouteDecision:
         reasons: List[str] = []
@@ -57,6 +66,7 @@ class AdaptiveRouter:
                 trace_id=envelope.trace_id,
                 route=RouteTier.TOOL,
                 model=features.matched_tool,
+                tool_args=features.tool_args,
                 reason=[f"deterministic tool match: {features.matched_tool}"],
                 confidence=1.0,
                 estimated_cost=0.0,
@@ -65,7 +75,7 @@ class AdaptiveRouter:
         # Privacy is a hard constraint (section 20) — restricted data can
         # never be routed to a cloud model, regardless of complexity.
         local_models = self.registry.local_only_models()
-        cloud_models = self.registry.cloud_capable_models()
+        cloud_models = self.registry.frontier_models()
 
         if envelope.privacy == Privacy.RESTRICTED:
             if not local_models:
@@ -116,10 +126,10 @@ class AdaptiveRouter:
         if local_models and cloud_models:
             skip = self._why_skip_local(envelope, features, self._best_model(local_models, features.category))
             if skip:
-                chosen = self._best_model(cloud_models, features.category)
+                tier, chosen = self.escalation_target(features.category)
                 return RouteDecision(
                     trace_id=envelope.trace_id,
-                    route=RouteTier.FRONTIER,
+                    route=tier,
                     model=chosen.name,
                     reason=[skip],
                     confidence=self.registry.expected_quality(chosen.name, features.category),
@@ -146,11 +156,11 @@ class AdaptiveRouter:
         # No local model registered at all — fall back to frontier.
         if not cloud_models:
             raise RuntimeError("No models registered in ModelRegistry.")
-        chosen = self._best_model(cloud_models, features.category)
-        reasons.append("no local model registered; routing to frontier")
+        tier, chosen = self.escalation_target(features.category)
+        reasons.append(f"no local model registered; routing to {tier.value}")
         return RouteDecision(
             trace_id=envelope.trace_id,
-            route=RouteTier.FRONTIER,
+            route=tier,
             model=chosen.name,
             reason=reasons,
             confidence=self.registry.expected_quality(chosen.name, features.category),

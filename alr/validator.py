@@ -181,12 +181,7 @@ class Validator:
 
         if len(body) < 10:
             hard.append("output empty or implausibly short")
-        if any(re.search(p, lowered) for p in REFUSAL_PATTERNS):
-            hard.append("model refused or deflected the task")
-        if truncated:
-            hard.append("output hit the generation length limit (truncated)")
-        if task and JSON_REQUEST.search(task.lower()) and not parses_as_json(body):
-            hard.append("JSON was requested but output does not parse as JSON")
+        hard += self._hard_failures(body, task, truncated)
 
         confidence = max(0.0, score - penalty)
         if hard:
@@ -205,6 +200,29 @@ class Validator:
             hard_failures=hard,
             agreement=None if agreement is None else round(agreement, 3),
             threshold=threshold,
+        )
+
+    @staticmethod
+    def _hard_failures(body: str, task: Optional[str], truncated: bool) -> List[str]:
+        hard = []
+        if any(re.search(p, body.lower()) for p in REFUSAL_PATTERNS):
+            hard.append("model refused or deflected the task")
+        if truncated:
+            hard.append("output hit the generation length limit (truncated)")
+        if task and JSON_REQUEST.search(task.lower()) and not parses_as_json(body):
+            hard.append("JSON was requested but output does not parse as JSON")
+        return hard
+
+    def validate_cheap_result(self, text: str, model_name: str, category: str, task: str, truncated: bool) -> ValidationResult:
+        """Only definite failures move a cheap cloud answer up. A short answer
+        ("Positive") or an honest "possibly" is normal from a capable model."""
+        hard = self._hard_failures(text, task, truncated)
+        return ValidationResult(
+            confidence=0.1 if hard else self.registry.expected_quality(model_name, category),
+            should_escalate=bool(hard),
+            reasons=[f"hard failure: {h}" for h in hard] or [f"{model_name} answer passed basic checks"],
+            hard_failures=hard,
+            threshold=self.registry.threshold_for(category),
         )
 
     def local_can_pass(self, model_name: str, category: str) -> bool:

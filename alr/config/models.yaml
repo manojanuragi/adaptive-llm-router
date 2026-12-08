@@ -12,6 +12,15 @@ models:
     context_window: 8192                # tokens requested from Ollama (num_ctx); bigger needs more RAM
     privacy: high                       # never leaves the machine
 
+  claude-haiku:
+    provider: anthropic
+    model_name: claude-haiku-5-5
+    tier: cheap                         # tried before the frontier model; remove this entry to switch the tier off
+    capabilities: [coding, summarization, extraction, log_analysis, classification, reasoning]
+    cost_per_1k_tokens: 0.0003          # blended placeholder, 1/20 of claude's (as on the rate card)
+    latency_ms_p50: 5000
+    privacy: cloud
+
   claude:
     provider: anthropic
     model_name: claude-sonnet-5
@@ -32,20 +41,34 @@ models:
 # Values are 0..1 priors — replace with measured numbers once you have
 # real outcome data (see tracing.py / TraceStore.summary_metrics()).
 capability_matrix:
-  local-coder:
-    architecture: 0.50
-    security_review: 0.55
-    code_debugging: 0.65
-    code_generation: 0.75
-    planning: 0.60
-    code_explanation: 0.85
+  local-coder:   # measured: share of llama3.2:3b answers graded good enough (18 training tasks each)
+    architecture: 0.33
+    security_review: 0.33
+    code_debugging: 0.33
+    code_generation: 0.28
+    planning: 0.11
+    code_explanation: 0.22
+    log_analysis: 0.11
+    summarization: 0.33
+    classification: 0.50
+    documentation: 0.33
+    retrieval: 0.44
+    data_extraction: 0.61
+    general_reasoning: 0.39
+  claude-haiku:   # 38 of 40 held-out answers graded good enough; too few to rate each category
+    architecture: 0.90
+    security_review: 0.90
+    code_debugging: 0.90
+    code_generation: 0.90
+    planning: 0.90
+    code_explanation: 0.90
     log_analysis: 0.90
-    summarization: 0.92
+    summarization: 0.90
     classification: 0.90
-    documentation: 0.88
-    retrieval: 0.93
-    data_extraction: 0.96
-    general_reasoning: 0.70
+    documentation: 0.90
+    retrieval: 0.90
+    data_extraction: 0.90
+    general_reasoning: 0.90
   claude:
     architecture: 0.96
     security_review: 0.95

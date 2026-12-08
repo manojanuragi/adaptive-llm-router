@@ -4,7 +4,8 @@ from __future__ import annotations
 import re
 from typing import Dict, List, Tuple
 
-# Tier-0 deterministic-tool patterns (section 5, Tier 0).
+# Loose Tier-0 patterns (section 5, Tier 0), tried after the exact rules in
+# alr/commands.py.
 # (regex, tool_name, category)
 TOOL_PATTERNS: List[Tuple[str, str, str]] = [
     (r"\bgit\s+status\b", "git_status", "tool_execution"),
@@ -23,6 +24,7 @@ TOOL_PATTERNS: List[Tuple[str, str, str]] = [
 TOOL_MAX_WORDS = 16
 TOOL_BLOCKERS = re.compile(
     r"\b(why|how|explain|design|should|compare|improve|optimi[sz]e|refactor|debug|"
+    r"write|draft|summari[sz]e|review|fix|difference|"
     r"what\s+does|what\s+is|help\s+me\s+understand)\b"
 )
 

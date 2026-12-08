@@ -41,6 +41,7 @@ from typing import Any, Dict, Optional
 from .registry import ModelRegistry, ModelSpec
 
 CLAUDE_CLI_BIN = "claude"
+CLI_SYSTEM_PROMPT = "You are a helpful assistant. Answer the user's request directly and completely."
 ANTHROPIC_API_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_API_VERSION = "2023-06-01"
 TRANSPORT_ENV_VAR = "ALR_FRONTIER_TRANSPORT"
@@ -188,6 +189,10 @@ def _call_frontier_llm_cli(
         "--output-format", "json",
         "--model", spec.model_name,
         "--restricted",
+        # A plain completion: without these the CLI adds ~15k tokens of its own
+        # instructions per call and lets the model read files on this machine.
+        "--tools", "",
+        "--system-prompt", CLI_SYSTEM_PROMPT,
     ]
     try:
         with tempfile.TemporaryDirectory(prefix="alr-claude-") as workdir:

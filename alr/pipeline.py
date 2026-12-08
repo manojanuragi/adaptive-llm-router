@@ -1,7 +1,7 @@
 """The core loop from section 41:
 
   UNDERSTAND -> CLASSIFY -> ESTIMATE COMPLEXITY -> CHECK POLICY ->
-  SELECT TOOL/LOCAL/FRONTIER -> EXECUTE -> VALIDATE -> ESCALATE IF NEEDED ->
+  SELECT TOOL/LOCAL/CHEAP/FRONTIER -> EXECUTE -> VALIDATE -> ESCALATE IF NEEDED ->
   MEASURE -> LEARN
 
 This module wires the pieces together. It's intentionally thin — each
@@ -148,13 +148,16 @@ class Pipeline:
           the *entire* frontier-equivalent cost for the same token volume
           (estimated via the registry's frontier `cost_per_1k_tokens` rate)
           counts as saved.
+        - Cheap-tier responses are compared with the frontier model's price
+          for the same call, scaled from the real bill so that tokens the
+          `claude` CLI adds are counted on both sides.
         - Frontier responses (direct or escalated) already paid frontier
           cost — the only savings available there are from the Context
           Firewall (sections 12/23) shrinking the prompt before it was
           sent, so savings are computed from context_tokens_before/after
           when present, and zero otherwise.
         """
-        cloud_models = self.registry.cloud_capable_models()
+        cloud_models = self.registry.frontier_models()
         input_rate = cloud_models[0].input_rate if cloud_models else 0.0
 
         if result.route in (RouteTier.LOCAL, RouteTier.TOOL) and not result.escalated:
@@ -165,6 +168,14 @@ class Pipeline:
             result.cost_saved_pct = round((result.cost_saved / baseline) * 100, 2) if baseline > 0 else 0.0
             result.tokens_saved = total_tokens
             result.tokens_saved_pct = 100.0 if total_tokens > 0 else 0.0
+            return
+
+        if result.route == RouteTier.CHEAP and cloud_models:
+            same_call = [estimate_cost(m, 1000 * result.input_tokens, 1000 * result.output_tokens)
+                         for m in (self.registry.get(result.model), cloud_models[0])]
+            result.baseline_cost = round(result.cost * same_call[1] / same_call[0], 6) if same_call[0] else result.cost
+            result.cost_saved = round(result.baseline_cost - result.cost, 6)
+            result.cost_saved_pct = round(result.cost_saved / result.baseline_cost * 100, 2) if result.baseline_cost else 0.0
             return
 
         if (
@@ -220,16 +231,16 @@ class Pipeline:
         return n - 1
 
     def _escalation_decision(self, envelope, decision, features, result, validation) -> Optional[RouteDecision]:
-        """Frontier RouteDecision to escalate to, or None to keep the local
-        result. Escalates on low validation confidence *and* when the local
-        model was unreachable (section 22: fail over, don't fail the task)."""
+        """Next tier's RouteDecision, or None to keep this result. Escalates
+        on failed validation *and* when the model itself was unavailable
+        (section 22: fail over, don't fail the task)."""
         if result.success:
             if validation is None or not validation.should_escalate:
                 return None
-        elif result.escalation_reason != "local model unavailable":
+        elif decision.route != RouteTier.CHEAP and result.escalation_reason != "local model unavailable":
             return None
 
-        target = self.router.escalation_target(features.category)
+        target = self.router.escalation_target(features.category, after=decision.route)
         if envelope.privacy == Privacy.RESTRICTED or target is None:
             if result.success:
                 result.escalation_reason = (
@@ -237,23 +248,73 @@ class Pipeline:
                 )
             return None
 
+        tier, model = target
         return RouteDecision(
             trace_id=envelope.trace_id,
-            route=RouteTier.FRONTIER,
-            model=target.name,
-            reason=decision.reason + [f"escalated from {decision.model} to {target.name}"],
-            confidence=self.registry.expected_quality(target.name, features.category),
+            route=tier,
+            model=model.name,
+            reason=decision.reason + [f"escalated from {decision.model} to {model.name}"],
+            confidence=self.registry.expected_quality(model.name, features.category),
         )
 
     @staticmethod
-    def _mark_escalated(escalated: ExecutionResult, local: ExecutionResult, validation) -> ExecutionResult:
+    def _mark_escalated(escalated: ExecutionResult, previous: ExecutionResult, validation) -> ExecutionResult:
         escalated.escalated = True
         if validation is not None:
-            escalated.escalation_reason = "; ".join(validation.reasons)
+            why = "; ".join(validation.reasons)
             escalated.validation_reasons = validation.reasons
+        elif previous.route == RouteTier.CHEAP:
+            why = f"{previous.model} failed: {str(previous.output)[:200]}"
         else:
-            escalated.escalation_reason = local.escalation_reason
+            why = previous.escalation_reason
+        if previous.escalated:  # second step up: keep the first reason too
+            why = f"{previous.escalation_reason}; then {why}"
+        escalated.escalation_reason = why
+        escalated.cost = round(escalated.cost + previous.cost, 6)  # both calls were billed
         return escalated
+
+    def _check_cheap(self, envelope, decision, features, result):
+        """(validation, next decision) for a cheap-tier result; a failed call
+        has nothing to validate and moves straight up."""
+        validation = None
+        if result.success:
+            validation = self.validator.validate_cheap_result(
+                str(result.output), decision.model, features.category, envelope.task, result.truncated)
+            result.confidence = validation.confidence
+            result.validation_reasons = result.validation_reasons + validation.reasons
+        return validation, self._escalation_decision(envelope, decision, features, result, validation)
+
+    def _needs_local_fallback(self, decision, result) -> bool:
+        """Claude unreachable (offline, usage limit, outage): a flagged local
+        answer beats none. Not for tasks sent straight to the frontier model:
+        those are high-risk or too complex for a weak answer."""
+        return (
+            not result.success
+            and result.route in (RouteTier.CHEAP, RouteTier.FRONTIER)
+            and decision.route in (RouteTier.LOCAL, RouteTier.CHEAP)
+            and bool(self.registry.local_only_models())
+        )
+
+    def _local_fallback_decision(self, envelope, features) -> RouteDecision:
+        local = self.router._best_model(self.registry.local_only_models(), features.category)
+        return RouteDecision(
+            trace_id=envelope.trace_id, route=RouteTier.LOCAL, model=local.name,
+            reason=["cloud models unavailable"],
+            confidence=self.registry.expected_quality(local.name, features.category),
+        )
+
+    def _use_local_fallback(self, envelope, fallback, features, local, failed) -> ExecutionResult:
+        """The local answer with a warning, or the cloud failure if the local
+        one is missing or definitely broken."""
+        if not local.success or self._validate_local(envelope, fallback, features, local).hard_failures:
+            return failed
+        local.escalated = True
+        local.escalation_reason = (
+            f"WARNING: Claude was unavailable ({str(failed.output)[:200]}); "
+            f"this is {local.model}'s answer and may be wrong"
+        )
+        local.cost = round(local.cost + failed.cost, 6)
+        return local
 
     def _build_local_prompt(self, envelope: TaskEnvelope, spec) -> str:
         """Tier 1 gets the raw evidence. Oversized input normally routes to
@@ -286,6 +347,8 @@ class Pipeline:
             return result
 
         result = self._execute(envelope, decision)
+        current = decision  # the tier `result` came from; traces keep the initial decision
+        local_result = result if decision.route == RouteTier.LOCAL else None
 
         if decision.route == RouteTier.LOCAL:
             validation = None
@@ -298,6 +361,17 @@ class Pipeline:
             target = self._escalation_decision(envelope, decision, features, result, validation)
             if target is not None:
                 result = self._mark_escalated(self._execute(envelope, target), result, validation)
+                current = target
+
+        if current.route == RouteTier.CHEAP:
+            validation, target = self._check_cheap(envelope, current, features, result)
+            if target is not None:
+                result = self._mark_escalated(self._execute(envelope, target), result, validation)
+
+        if self._needs_local_fallback(decision, result):
+            fallback = self._local_fallback_decision(envelope, features)
+            local = local_result or self._execute(envelope, fallback)
+            result = self._use_local_fallback(envelope, fallback, features, local, result)
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
@@ -307,7 +381,7 @@ class Pipeline:
     def _execute(self, envelope: TaskEnvelope, decision: RouteDecision) -> ExecutionResult:
         if decision.route == RouteTier.TOOL:
             try:
-                output = run_tool(decision.model, envelope.payload)
+                output = run_tool(decision.model, {**decision.tool_args, **envelope.payload})
                 return ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=output, confidence=1.0, success=True,
@@ -337,7 +411,7 @@ class Pipeline:
                     escalation_reason="local model unavailable",
                 )
 
-        if decision.route == RouteTier.FRONTIER:
+        if decision.route in (RouteTier.CHEAP, RouteTier.FRONTIER):
             spec = self.registry.get(decision.model)
             prompt, ctx_before, ctx_after = self._build_frontier_prompt(envelope)
             try:
@@ -376,6 +450,8 @@ class Pipeline:
             return result
 
         result = await self._execute_async(envelope, decision, local_deadline if decision.route == RouteTier.LOCAL else deadline)
+        current = decision  # the tier `result` came from; traces keep the initial decision
+        local_result = result if decision.route == RouteTier.LOCAL else None
 
         if decision.route == RouteTier.LOCAL:
             validation = None
@@ -390,6 +466,17 @@ class Pipeline:
             target = self._escalation_decision(envelope, decision, features, result, validation)
             if target is not None:
                 result = self._mark_escalated(await self._execute_async(envelope, target, deadline), result, validation)
+                current = target
+
+        if current.route == RouteTier.CHEAP:
+            validation, target = self._check_cheap(envelope, current, features, result)
+            if target is not None:
+                result = self._mark_escalated(await self._execute_async(envelope, target, deadline), result, validation)
+
+        if self._needs_local_fallback(decision, result):
+            fallback = self._local_fallback_decision(envelope, features)
+            local = local_result or await self._execute_async(envelope, fallback, deadline)
+            result = self._use_local_fallback(envelope, fallback, features, local, result)
 
         self._compute_savings(result)
         result.latency_ms = int((time.time() - start) * 1000)
@@ -401,7 +488,7 @@ class Pipeline:
     ) -> ExecutionResult:
         if decision.route == RouteTier.TOOL:
             try:
-                output = await asyncio.to_thread(run_tool, decision.model, envelope.payload)
+                output = await asyncio.to_thread(run_tool, decision.model, {**decision.tool_args, **envelope.payload})
                 return ExecutionResult(
                     trace_id=envelope.trace_id, route=decision.route, model=decision.model,
                     output=output, confidence=1.0, success=True,
@@ -431,11 +518,15 @@ class Pipeline:
                     escalation_reason="local model unavailable",
                 )
 
-        if decision.route == RouteTier.FRONTIER:
+        if decision.route in (RouteTier.CHEAP, RouteTier.FRONTIER):
             spec = self.registry.get(decision.model)
             prompt, ctx_before, ctx_after = self._build_frontier_prompt(envelope)
             try:
-                resp = await call_frontier_llm_async(spec, prompt, deadline=deadline)
+                resp = await call_frontier_llm_async(
+                    spec, prompt, deadline=deadline,
+                    # The frontier model is the cheap tier's retry.
+                    max_attempts=1 if decision.route == RouteTier.CHEAP else 3,
+                )
                 return self._frontier_result(envelope, decision, spec, resp, ctx_before, ctx_after)
             except FrontierLLMError as e:
                 return ExecutionResult(

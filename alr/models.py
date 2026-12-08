@@ -28,6 +28,7 @@ class Risk(str, Enum):
 class RouteTier(str, Enum):
     TOOL = "tool"
     LOCAL = "local"
+    CHEAP = "cheap"  # low-cost cloud model, tried before the frontier one
     FRONTIER = "frontier"
 
 
@@ -62,6 +63,8 @@ class TaskFeatures:
     context_size: int
     is_code: bool
     matched_tool: Optional[str] = None
+    # Arguments read from the request text; the caller's payload wins.
+    tool_args: Dict[str, Any] = field(default_factory=dict)
     # How sure the analyzer is about `category` (0..1): 1.0 for tool
     # matches and declared task types, lower when categories compete.
     classification_confidence: float = 1.0
@@ -81,6 +84,7 @@ class RouteDecision:
     confidence: float
     estimated_cost: float = 0.0
     alternatives: List[str] = field(default_factory=list)
+    tool_args: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

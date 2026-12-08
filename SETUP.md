@@ -77,8 +77,8 @@ individual use.
 
 ## 5. (Optional) Set up a local model for Tier 1
 
-Skip this if you're fine with every non-trivial task going to the (paid)
-frontier tier.
+Most tasks go to Claude Haiku, so this is needed only for `--privacy restricted`
+tasks and as a fallback when Claude can't be reached.
 
 ```bash
 # install Ollama: https://ollama.com
@@ -87,7 +87,7 @@ ollama pull llama3.2:3b     # or any model you prefer
 # models.local-coder.model_name to match
 ```
 
-Without Ollama running, local-tier tasks fail over to the frontier model.
+Without Ollama running, local-tier tasks go to Claude Haiku instead.
 Tasks marked `privacy=restricted` never do; they return `success=False`.
 
 ## 6. Run the full pipeline with real execution
@@ -107,6 +107,8 @@ set of example tasks. To actually use ALR for your own real, ad-hoc work
 from the terminal, use `alr_cli.py` instead:
 
 ```bash
+python3 alr_cli.py "list tools"            # everything that needs no model
+python3 alr_cli.py "what is 15% of 240"
 python3 alr_cli.py "git status"
 python3 alr_cli.py "Summarize this incident: connection pool exhausted under load"
 echo "some task text" | python3 alr_cli.py
@@ -137,7 +139,7 @@ pip install -r requirements.txt
 # per-caller usage tracking (see step 10):
 export ALR_API_KEYS="$(openssl rand -hex 32)"
 
-# Optional: let API callers use the git/grep/ls/test tools on this folder
+# Optional: let API callers use the git, file, system and test tools here
 export ALR_API_WORKSPACE_TOOLS=1
 
 uvicorn alr.api:app --reload

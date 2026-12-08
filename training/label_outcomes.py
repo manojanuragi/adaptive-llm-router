@@ -198,7 +198,7 @@ def main() -> None:
 
     registry = ModelRegistry()
     local_spec = registry.local_only_models()[0]
-    judge_spec = max(registry.cloud_capable_models(), key=lambda m: registry.expected_quality(m.name, "classification"))
+    judge_spec = max(registry.frontier_models(), key=lambda m: registry.expected_quality(m.name, "classification"))
 
     print(f"{len(done)} already labeled, {len(todo)} to label now "
           f"(local={local_spec.model_name}, judge={judge_spec.model_name})")
