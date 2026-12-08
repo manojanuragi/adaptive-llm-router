@@ -1,6 +1,6 @@
 name: Scheduled Savings Benchmark
 
-# Runs every 6 hours, headlessly (no interactive `claude login` session
+# Runs once a day, headlessly (no interactive `claude login` session
 # available in Actions). Two auth options, checked in this order:
 #
 #   1. CLAUDE_CODE_OAUTH_TOKEN (preferred) — a long-lived headless token
@@ -17,7 +17,7 @@ name: Scheduled Savings Benchmark
 # repo, so the savings track record is visible directly in git history.
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "30 2 * * *"  # 08:00 IST
   workflow_dispatch: {}
 
 permissions:
@@ -64,6 +64,12 @@ jobs:
       - name: Install Claude Code CLI
         if: steps.auth.outputs.mode == 'cli'
         run: npm install -g @anthropic-ai/claude-code@2.1.337 && claude --version
+
+      - name: Start the local model (Ollama)
+        run: |
+          docker run -d --name ollama -p 11434:11434 ollama/ollama:latest
+          for i in $(seq 30); do curl -sf localhost:11434/api/tags && break; sleep 2; done
+          docker exec ollama ollama pull llama3.2:3b
 
       - name: Run savings benchmark
         env:

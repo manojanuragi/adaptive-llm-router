@@ -21,7 +21,7 @@ autoscaling support.
 | Cheap cloud tier (Claude Haiku, `tier: cheap` in `models.yaml`) | ✅ real, tested, tried live; same connector as Tier 2 |
 | Tier 2 frontier LLM connector (Claude) | ✅ real code, sync + async, retry/circuit-breaker; **two selectable transports** — shell out to the `claude` CLI, billed against your Claude Pro/Max subscription (interactive `claude login`, or headless via `CLAUDE_CODE_OAUTH_TOKEN`), or call the raw Anthropic Messages API directly (optional, `ANTHROPIC_API_KEY`) — see "Two ways to run Tier 2" below |
 | Token/cost savings tracking (per response + rolled up) | ✅ real, tested — `Pipeline._compute_savings()`; see "Token & cost savings tracking" below |
-| Scheduled savings benchmark, committed to git every 6h | ✅ real — `.github/workflows/benchmark.yml` + `benchmarks/record_savings.py`; see "Scheduled savings benchmark" below |
+| Scheduled savings benchmark, committed to git daily | ✅ real — `.github/workflows/benchmark.yml` + `benchmarks/record_savings.py`; see "Scheduled savings benchmark" below |
 | Confidence/escalation logic | ✅ real, tested — Stage-2 validator (hard-failure checks, per-category thresholds, optional self-consistency voting, local-outage failover); still heuristic, see "Honest limitations" |
 | Context firewall | ✅ real, tested — sends `payload["context_text"]` to the frontier model in full, shortening only long logs |
 | Policy engine (section 21) | ✅ real, tested — deny/require-approval on high-risk patterns, enforced inside the pipeline |
@@ -333,8 +333,8 @@ training/
 demo.py               Zero-dependency routing-decisions-only demo
 pipeline_demo.py      Full pipeline demo with real execution
 benchmarks/
-  compare_direct_vs_router.py  Direct Claude vs. adaptive router — cost + accuracy (see "Benchmark" section)
-  record_savings.py            Scheduled savings snapshot — run by benchmark.yml every 6h (see "Scheduled savings benchmark")
+  tasks.py                     77 everyday requests with known-answer checks
+  record_savings.py            Router vs. Sonnet: routes, correct answers, cost (see "Benchmark" section)
   history/                      Committed savings track record: savings_history.jsonl (raw) + SUMMARY.md (table)
 Dockerfile            Non-root, healthcheck, workspace-sandboxed
 docker-compose.yml    App (N replicas) + nginx load balancer + Postgres + Redis + Ollama — scale-ready by default
@@ -343,7 +343,7 @@ requirements-api.lock Pinned dependencies for the Docker image
 nginx.conf            Round-robin load balancer config for docker-compose --scale
 k8s/                  Kubernetes manifests: Deployment, Service, HPA, ConfigMap, PDB, demo Postgres/Redis
 .github/workflows/ci.yml         Test suite + Docker stack smoke test on every push
-.github/workflows/benchmark.yml  Scheduled savings benchmark, every 6h — see "Scheduled savings benchmark"
+.github/workflows/benchmark.yml  Scheduled savings benchmark, daily — see "Scheduled savings benchmark"
 ```
 
 Each module only depends on the ones below it in this list (tools/connectors
@@ -455,48 +455,31 @@ pass_at_k_from_attempts(attempts, k=1)
 
 ## Benchmark: direct Claude vs. the adaptive router
 
-A real, reproducible run comparing **calling Claude directly (no router)**
-against **routing through ALR** on 2 tasks, using the CLI-based connector
-above (`llama3.2:3b` via Ollama for Tier 1, `claude-sonnet-5` via the
-`claude` CLI for Tier 2). Reproduce it yourself:
-`python3 benchmarks/compare_direct_vs_router.py`.
+`benchmarks/tasks.py` holds 77 everyday requests (quick questions, coding,
+documents, planning, high-risk and private ones), each with a known-answer
+check. `benchmarks/record_savings.py` sends them through the router, and
+straight to Sonnet where Sonnet can do them at all.
 
-Both tasks were graded objectively — string/regex match against a known
-ground truth, not an LLM judge — so "accuracy" below is a hard pass/fail:
+```bash
+python3 benchmarks/record_savings.py --routes   # where each task goes first; free
+python3 benchmarks/record_savings.py --all      # all of them for real, roughly 120 Claude calls
+```
 
-| Task | Direct Claude | Adaptive Router | Accuracy (both) |
-|---|---|---|---|
-| `log_extraction` (log_analysis; ground truth = 3 named exceptions) | frontier, **$0.02463**, 7.9s | escalated to frontier, **$0.01204**, 20.4s | 1.00 / 1.00 |
-| `code_debugging` (an off-by-one bug with a known correct fix) | frontier, **$0.02284**, 7.2s | **resolved locally, $0.00000**, 7.7s | 1.00 / 1.00 |
-| **Total** | **$0.04748** | **$0.01204** | **1.00 / 1.00** |
+One full run of the first 40 tasks on 2026-12-08:
 
-Headline: **74.6% cost reduction, zero accuracy loss** on this run — but
-two caveats matter more than that single number:
+| Answered by | Tasks | Correct |
+|---|---|---|
+| Tool | 7 | 7 |
+| Local (`llama3.2:3b`) | 3 | 2 |
+| Haiku | 26 | 26 |
+| Sonnet | 4 | 4 |
 
-1. **The `log_extraction` cost gap is mostly a prompt-cache artifact, not
-   a routing win.** The router correctly judged the local model couldn't
-   reliably do structured extraction and escalated to frontier anyway —
-   same tier as the direct call. The $0.01204 vs. $0.02463 difference is
-   Claude Code's own prompt cache being warm from the immediately
-   preceding direct call in the same benchmark run. Spread the same
-   requests out in production and expect that task's routed cost to land
-   close to the direct cost, not half of it.
-2. **The real, unconfounded win is `code_debugging`: 100% of that call's
-   cost avoided for an identically correct answer.** Rerunning that exact
-   task afterward produced a *different* outcome — the local model's
-   self-reported confidence came out lower that time and it escalated
-   anyway (cost $0.008, still correct). That's not benchmark noise, it's
-   the limitation directly below: local self-reported confidence is
-   heuristic and uncalibrated, so the same task can resolve locally one
-   run and escalate the next. **Expect savings to vary run to run**,
-   proportional to how much of your real workload the local model can
-   actually handle — not a fixed percentage.
+On the 35 tasks Sonnet also answered directly, the router got 34 right for $0.09
+and Sonnet got 35 right for $0.32 (72% saved, at API prices). The miss was a wrong
+invoice due date from the local model, which the validator accepted.
 
-Across all 3 trials (2 in the run above + 1 rerun), the router never
-produced a less accurate answer than calling Claude directly — it either
-matched it at the same cost (correctly escalating) or matched it for
-free (correctly staying local). That is the actual value proposition:
-never worse, sometimes free — not a guaranteed discount.
+This is one run of invented tasks. Emails, plans and designs are only checked for
+the facts they must contain, so it doesn't show that Haiku writes as well as Sonnet.
 
 ## Token & cost savings tracking
 
@@ -543,20 +526,21 @@ as the rest of this MVP's economics, see Honest limitations below):**
 
 ## Scheduled savings benchmark
 
-`.github/workflows/benchmark.yml` runs every 6 hours (`cron: "0 */6 * *
-*"`, plus a manual `workflow_dispatch` trigger) and:
+`.github/workflows/benchmark.yml` runs once a day (and on demand through
+`workflow_dispatch`) and:
 
 1. Picks an auth method — `CLAUDE_CODE_OAUTH_TOKEN` (headless CLI,
    billed against your Claude Pro/Max subscription) if set, else
    `ANTHROPIC_API_KEY` (raw API billing) if that's set instead, else
    fails with a clear error naming both options.
-2. Runs `benchmarks/record_savings.py` — a small, fixed task set (one
-   free Tier-0 tool task, one task engineered to route straight to the
-   frontier tier) through the real `Pipeline`.
-   If any task fails, the job fails and nothing is recorded.
-3. Appends the run's per-task and aggregate savings numbers as one JSON
-   line to `benchmarks/history/savings_history.jsonl`, and one row to the
-   human-readable `benchmarks/history/SUMMARY.md` table.
+2. Starts Ollama with `llama3.2:3b`, then runs `benchmarks/record_savings.py`
+   on 2 or 3 tasks no daily run has used before: tool + Haiku + Sonnet one day,
+   local + Haiku the next. If a model is unavailable, the job fails and nothing
+   is recorded. After 30 runs the tasks are used up and the job fails until you
+   add new ones to `benchmarks/tasks.py`.
+3. Appends every answer, route and cost to
+   `benchmarks/history/savings_history.jsonl`, and one row to the
+   `benchmarks/history/SUMMARY.md` table.
 4. Commits both files back to the repo (`[skip ci]` so it doesn't
    re-trigger the main test workflow) — so the savings track record is
    visible directly in git history, not just in a dashboard that resets.
@@ -578,19 +562,8 @@ Neither secret is required for the rest of the app to work — this is only
 for the scheduled workflow. It fails loudly with a clear error if neither
 is configured, rather than silently no-opping.
 
-**History note:** 251 rows recorded from 2026-09-12 to 2026-12-06 show $0.00
-because the frontier task failed every time (the installed CLI rejected
-`--restricted`) while the job still passed. They are not measurements. The
-task set also has no local-model task, so it can't show routing savings.
-
-**Cost note:** this calls Claude 4 times a day, forever, for as long as
-the workflow is enabled — against your subscription's usage limits if
-using `CLAUDE_CODE_OAUTH_TOKEN`, or as metered spend if using
-`ANTHROPIC_API_KEY`. The default task set is deliberately tiny and cheap
-(one free tool call + one short architecture prompt) — if you expand
-`TASKS` in `benchmarks/record_savings.py`, that cost scales with it.
-Disable the workflow (or widen the cron interval) if you don't want the
-recurring usage.
+**Cost note:** each daily run makes about 2 to 5 Claude calls, including the
+Sonnet comparison, against your subscription's limits or your API bill.
 
 ## Honest limitations (read before you pitch this to anyone)
 
@@ -693,7 +666,7 @@ section for exactly what was tested and how to reproduce it.
 |---|---|
 | Frontier connector only worked with an interactive `claude login` session, no headless option | `CLAUDE_CODE_OAUTH_TOKEN` support for the existing CLI transport (headless, still billed against your Claude Pro/Max subscription — no code change needed, `subprocess.run()` already inherits the environment) plus a fully optional `alr/frontier_llm.py::_call_frontier_llm_api` — raw Anthropic Messages API over stdlib `urllib`, selected via `ALR_FRONTIER_TRANSPORT=api` — see "Two ways to run Tier 2" |
 | No per-response savings figure — only aggregate benchmark comparisons | `Pipeline._compute_savings()` populates `baseline_cost`/`cost_saved`/`cost_saved_pct`/`tokens_saved`/`tokens_saved_pct` on every `ExecutionResult`, surfaced in `/execute`, `/metrics`, `/metrics/full`, and persisted in the trace store (`_V3_COLUMNS` in `alr/tracing.py`, migrated in place) — see "Token & cost savings tracking" |
-| No automated record of savings over time | `.github/workflows/benchmark.yml` — 6-hour cron running `benchmarks/record_savings.py` against the API transport, committing results to `benchmarks/history/` — see "Scheduled savings benchmark" |
+| No automated record of savings over time | `.github/workflows/benchmark.yml` — daily cron running `benchmarks/record_savings.py`, committing results to `benchmarks/history/` — see "Scheduled savings benchmark" |
 
 ## Deploying it
 
